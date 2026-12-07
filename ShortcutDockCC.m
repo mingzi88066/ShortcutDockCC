@@ -926,6 +926,20 @@ static UIImage *SDSelectedShortcutIcon(CGFloat size) {
 }
 
 // Renders the selected shortcut's own icon through WorkflowKit's icon drawer.
+static void SDDumpIconImage(UIImage *image) {
+    if (image == nil) {
+        return;
+    }
+    @try {
+        NSData *png = UIImagePNGRepresentation(image);
+        if (png != nil) {
+            [png writeToFile:@"/var/mobile/Library/Preferences/com.shortcutdock.cc.icon.png"
+                   atomically:YES];
+        }
+    } @catch (__unused NSException *exception) {
+    }
+}
+
 static UIImage *SDShortcutIconForSelection(CGFloat size) {
     NSString *name = SDSelectedShortcut();
     id icons = SDPreference(@"KnownShortcutIcons");
@@ -937,8 +951,9 @@ static UIImage *SDShortcutIconForSelection(CGFloat size) {
         return nil;
     }
     long long glyph = [entry[@"glyph"] longLongValue];
-    SDWriteDebug(@"IconRender",
-                 [NSString stringWithFormat:@"glyph=%lld name=%@", glyph, name]);
+    long long background = [entry[@"bg"] longLongValue];
+    SDWriteDebug(@"IconRender", [NSString stringWithFormat:@"glyph=%lld bg=%lld name=%@",
+                                                           glyph, background, name]);
     if (glyph <= 0) {
         return nil;
     }
@@ -948,57 +963,96 @@ static UIImage *SDShortcutIconForSelection(CGFloat size) {
         workflowKit = dlopen("/System/Library/PrivateFrameworks/WorkflowKit.framework/WorkflowKit",
                              RTLD_LAZY);
     }
-    Class drawerClass = NSClassFromString(@"WFWorkflowIconDrawer");
-    if (drawerClass == Nil) {
-        return nil;
-    }
 
+    UIImage *image = nil;
     @try {
-        id drawer = ((id(*)(id, SEL))objc_msgSend)(drawerClass, @selector(alloc));
-        drawer = ((id(*)(id, SEL))objc_msgSend)(drawer, @selector(init));
-        SEL setGlyph = NSSelectorFromString(@"setGlyphCharacter:");
-        if ([drawer respondsToSelector:setGlyph]) {
-            ((void (*)(id, SEL, unsigned short))objc_msgSend)(drawer, setGlyph,
-                                                              (unsigned short)glyph);
-        }
-        SEL setSize = NSSelectorFromString(@"setGlyphSize:");
-        if ([drawer respondsToSelector:setSize]) {
-            ((void (*)(id, SEL, double))objc_msgSend)(drawer, setSize, (double)size);
-        }
-        SEL imageSelector = NSSelectorFromString(@"imageWithSize:scale:");
-        if ([drawer respondsToSelector:imageSelector]) {
-            id rendered = ((id(*)(id, SEL, CGSize, CGFloat))objc_msgSend)(
-                drawer, imageSelector, CGSizeMake(size, size), UIScreen.mainScreen.scale);
-            if ([rendered isKindOfClass:UIImage.class]) {
-                return rendered;
+        Class iconClass = NSClassFromString(@"WFWorkflowIcon");
+        Class drawerClass = NSClassFromString(@"WFWorkflowIconDrawer");
+        if (iconClass != Nil && drawerClass != Nil) {
+            id wfIcon = ((id(*)(id, SEL, long long, unsigned short, id))objc_msgSend)(
+                ((id(*)(id, SEL))objc_msgSend)(iconClass, @selector(alloc)),
+                NSSelectorFromString(@"initWithBackgroundColorValue:glyphCharacter:customImageData:"),
+                background, (unsigned short)glyph, nil);
+            id drawer = nil;
+            if (wfIcon != nil) {
+                drawer = ((id(*)(id, SEL, id))objc_msgSend)(
+                    ((id(*)(id, SEL))objc_msgSend)(drawerClass, @selector(alloc)),
+                    NSSelectorFromString(@"initWithIcon:"), wfIcon);
             }
-            // WFWorkflowIconDrawer answers with a WFImage, not a UIImage: take
-            // its CGImage (or its data) and build one.
-            CGImageRef cgImage = NULL;
-            CGFloat scale = UIScreen.mainScreen.scale;
-            if ([rendered respondsToSelector:@selector(CGImage)]) {
-                cgImage = ((CGImageRef(*)(id, SEL))objc_msgSend)(rendered, @selector(CGImage));
-            }
-            if ([rendered respondsToSelector:@selector(scale)]) {
-                CGFloat renderedScale = ((CGFloat(*)(id, SEL))objc_msgSend)(rendered, @selector(scale));
-                if (renderedScale > 0.0) {
-                    scale = renderedScale;
+            if (drawer == nil) {
+                drawer = ((id(*)(id, SEL))objc_msgSend)(
+                    ((id(*)(id, SEL))objc_msgSend)(drawerClass, @selector(alloc)), @selector(init));
+                SEL setGlyph = NSSelectorFromString(@"setGlyphCharacter:");
+                if ([drawer respondsToSelector:setGlyph]) {
+                    ((void(*)(id, SEL, unsigned short))objc_msgSend)(drawer, setGlyph,
+                                                                    (unsigned short)glyph);
                 }
             }
-            if (cgImage != NULL) {
-                return [UIImage imageWithCGImage:cgImage scale:scale orientation:UIImageOrientationUp];
-            }
-            if ([rendered respondsToSelector:@selector(data)]) {
-                NSData *data = ((id(*)(id, SEL))objc_msgSend)(rendered, @selector(data));
-                if ([data isKindOfClass:NSData.class] && data.length > 0) {
-                    return [UIImage imageWithData:data scale:scale];
+            SEL imageSelector = NSSelectorFromString(@"imageWithSize:scale:");
+            if ([drawer respondsToSelector:imageSelector]) {
+                id rendered = ((id(*)(id, SEL, CGSize, double))objc_msgSend)(
+                    drawer, imageSelector, CGSizeMake(size, size), 3.0);
+                if ([rendered isKindOfClass:UIImage.class]) {
+                    image = rendered;
+                } else {
+                    CGImageRef cgImage = NULL;
+                    if ([rendered respondsToSelector:@selector(CGImage)]) {
+                        cgImage = ((CGImageRef(*)(id, SEL))objc_msgSend)(rendered,
+                                                                        @selector(CGImage));
+                    }
+                    if (cgImage != NULL) {
+                        image = [UIImage imageWithCGImage:cgImage scale:3.0
+                                               orientation:UIImageOrientationUp];
+                    } else if ([rendered respondsToSelector:@selector(data)]) {
+                        NSData *data = ((id(*)(id, SEL))objc_msgSend)(rendered, @selector(data));
+                        if ([data isKindOfClass:NSData.class] && data.length > 0) {
+                            image = [UIImage imageWithData:data scale:3.0];
+                        }
+                    }
                 }
             }
         }
     } @catch (__unused NSException *exception) {
         SDLogErr("icon rendering failed: %{public}@", exception.reason);
     }
-    return nil;
+
+    if (image == nil) {
+        // Draw it ourselves: rounded plate plus the glyph in white.
+        @try {
+            UIGraphicsBeginImageContextWithOptions(CGSizeMake(size, size), NO, 3.0);
+            UIBezierPath *plate = [UIBezierPath
+                bezierPathWithRoundedRect:CGRectMake(0, 0, size, size)
+                              cornerRadius:size * 0.22];
+            [[UIColor colorWithRed:0.20 green:0.55 blue:0.95 alpha:1.0] setFill];
+            [plate fill];
+            NSString *character = nil;
+            uint32_t code = (uint32_t)glyph;
+            if (code >= 32 && code <= 0x10FFFF) {
+                UTF32Char scalar = (UTF32Char)code;
+                character = [[NSString alloc] initWithBytes:&scalar
+                                                     length:sizeof(scalar)
+                                                   encoding:NSUTF32LittleEndianStringEncoding];
+            }
+            if (character.length > 0) {
+                NSDictionary *attributes = @{
+                    NSFontAttributeName : [UIFont systemFontOfSize:size * 0.55
+                                                            weight:UIFontWeightSemibold],
+                    NSForegroundColorAttributeName : UIColor.whiteColor
+                };
+                CGSize textSize = [character sizeWithAttributes:attributes];
+                [character drawAtPoint:CGPointMake((size - textSize.width) / 2.0,
+                                                   (size - textSize.height) / 2.0)
+                        withAttributes:attributes];
+            }
+            image = UIGraphicsGetImageFromCurrentImageContext();
+            UIGraphicsEndImageContext();
+        } @catch (__unused NSException *exception) {
+            image = nil;
+        }
+    }
+
+    SDDumpIconImage(image);
+    return image;
 }
 
 static void SDRunShortcut(NSString *name, id context) {
