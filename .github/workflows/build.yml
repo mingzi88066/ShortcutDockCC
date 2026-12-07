@@ -11,53 +11,33 @@ permissions:
 jobs:
   deb:
     runs-on: ubuntu-22.04
+    container:
+      image: theos/theos:latest
+      options: --user root
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq make git curl xz-utils unzip perl fakeroot dpkg-dev file
-
-      - name: Set up Theos
+      - name: Environment
         run: |
           set -euo pipefail
-          if [ ! -d "$HOME/theos/makefiles" ]; then
-            git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
-          fi
-          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
-          test -d "$HOME/theos/makefiles"
+          echo "THEOS=${THEOS:-/opt/theos}"
+          export THEOS="${THEOS:-/opt/theos}"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          ls "$THEOS" || true
+          ls "$THEOS/sdks" || true
 
-      - name: Install Theos Linux toolchain
-        run: |
-          set -euo pipefail
-          if [ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ]; then
-            mkdir -p "$THEOS/toolchain"
-            curl -fL --retry 5 --retry-delay 3 -o /tmp/tc.tar.xz \
-              https://github.com/theos/toolchain/releases/latest/download/linux-toolchain.tar.xz
-            tar -xJf /tmp/tc.tar.xz -C "$THEOS/toolchain"
-          fi
-          ls "$THEOS/toolchain/linux/iphone/bin" | head
-
-      - name: Install iPhone SDK
+      - name: Install iPhoneOS 16.5 SDK
         run: |
           set -euo pipefail
           mkdir -p "$THEOS/sdks"
           if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
             curl -fL --retry 5 --retry-delay 3 -o /tmp/sdk.tar.xz \
+              https://github.com/theos/sdks/releases/download/master/iPhoneOS16.5.sdk.tar.xz \
+              || curl -fL --retry 5 --retry-delay 3 -o /tmp/sdk.tar.xz \
               https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz
             tar -xJf /tmp/sdk.tar.xz -C "$THEOS/sdks"
           fi
           ls "$THEOS/sdks"
-
-      - name: Provide ldid
-        run: |
-          set -euo pipefail
-          mkdir -p "$THEOS/bin"
-          curl -fL --retry 5 --retry-delay 3 -o "$THEOS/bin/ldid" \
-            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64
-          chmod +x "$THEOS/bin/ldid"
-          "$THEOS/bin/ldid" 2>&1 | head -2
 
       - name: Build
         run: |
@@ -68,6 +48,7 @@ jobs:
 
       - name: Stage artifact
         run: |
+          set -euo pipefail
           mkdir -p out
           cp packages/*.deb out/
           dpkg-deb -I out/*.deb
@@ -89,4 +70,4 @@ jobs:
           gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
           gh release create "$tag" out/*.deb \
             --title "Shortcut Dock CC 1.0.0 (rootless / roothide)" \
-            --notes "Control Center tile that lists your Shortcuts and runs the one you tap. Install the .deb with Sileo / Zebra on a rootless or roothide jailbreak with CCSupport, run sbreload, then add the module in Settings > Control Center."
+            --notes "Control Center module that opens a panel listing every Shortcut and runs the one you tap. Install the .deb with Sileo / Zebra on a rootless or roothide jailbreak with CCSupport, run sbreload, then add the module in Settings > Control Center."
