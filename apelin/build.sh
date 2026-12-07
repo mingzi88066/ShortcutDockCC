@@ -58,32 +58,6 @@ for file in ShortcutDockCC/Resources/*.png; do
 done
 chmod 0644 "${bundle:?}/Info.plist" "${bundle:?}"/*.png
 
-# CCSupport module provider: one Control Center tile per shortcut the user
-# ticked.
-provider="${stage:?}${APELIN_PREFIX}/Library/Application Support/CCSupport/ShortcutProvider.bundle"
-mkdir -p "${provider:?}"
-built=""
-for arch in ${archs:?}; do
-	obj="${work:?}/ShortcutProvider-${arch:?}.o"
-	lib="${work:?}/ShortcutProvider-${arch:?}.dylib"
-	clang -arch "${arch}" -fobjc-arc -O2 -Wno-deprecated-declarations \
-		-DAPELIN_BUILD_ID="\"${APELIN_BUILD_ID:?}\"" \
-		-c Probe/ShortcutProvider.m -o "${obj:?}"
-	clang -arch "${arch}" -dynamiclib -o "${lib:?}" "${obj:?}" \
-		-framework Foundation -framework UIKit -lsqlite3 \
-		-Wl,-undefined,dynamic_lookup
-	ldid -S "${lib:?}"
-	built="${built} ${lib:?}"
-done
-if [ "${APELIN_BOOTSTRAP:?}" = "rootless" ]; then
-	lipo -create ${built:?} -output "${provider:?}/ShortcutProvider"
-else
-	cp ${built:?} "${provider:?}/ShortcutProvider"
-fi
-chmod 0755 "${provider:?}/ShortcutProvider"
-cp Probe/Info.plist "${provider:?}/Info.plist"
-chmod 0644 "${provider:?}/Info.plist"
-
 # The LaunchDaemon that reads the Shortcuts database and caches the names.
 mkdir -p "${stage:?}${APELIN_PREFIX}/usr/bin" "${stage:?}${APELIN_PREFIX}/Library/LaunchDaemons"
 built=""
