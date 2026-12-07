@@ -897,6 +897,34 @@ static BOOL SDRunThroughWorkflowKit(NSString *name, NSString *identifier) {
 }
 
 
+static NSMutableDictionary<NSString *, UIImage *> *SDIconCache = nil;
+static UIImage *SDShortcutIconForSelection(CGFloat size);
+
+static UIImage *SDSelectedShortcutIcon(CGFloat size) {
+    NSString *name = SDSelectedShortcut();
+    if (name.length == 0) {
+        return nil;
+    }
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+      SDIconCache = [NSMutableDictionary dictionary];
+      int token = 0;
+      notify_register_dispatch(SD_CHANGED_NOTIFICATION, &token, dispatch_get_main_queue(),
+                               ^(int tid) {
+                                 [SDIconCache removeAllObjects];
+                               });
+    });
+    UIImage *cached = SDIconCache[name];
+    if (cached != nil) {
+        return cached;
+    }
+    UIImage *rendered = SDShortcutIconForSelection(size);
+    if (rendered != nil) {
+        SDIconCache[name] = rendered;
+    }
+    return rendered;
+}
+
 // Renders the selected shortcut's own icon through WorkflowKit's icon drawer.
 static UIImage *SDShortcutIconForSelection(CGFloat size) {
     NSString *name = SDSelectedShortcut();
@@ -1460,6 +1488,17 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
         }
     } @catch (__unused NSException *exception) {
     }
+
+    NSString *firstTitle = @"?";
+    if (_rows.count > 0) {
+        firstTitle = [_rows.firstObject propertyForKey:@"label"]
+                         ?: [_rows.firstObject propertyForKey:@"name"]
+                         ?: @"?";
+    }
+    SDWriteDebug(@"ListDebug",
+                 [NSString stringWithFormat:@"rows=%lu first=%@ selected=%@",
+                                            (unsigned long)_rows.count, firstTitle,
+                                            name]);
 }
 
 - (void)tableView:(UITableView *)tableView
@@ -1723,6 +1762,12 @@ static void SDCallSuperVoid(id self, SEL command) {
 }
 
 - (UIImage *)iconGlyph {
+    // Control Center draws the module's glyph, not its content view, so the
+    // selected shortcut's own icon has to be handed to it here.
+    UIImage *shortcutIcon = SDSelectedShortcutIcon(60.0);
+    if (shortcutIcon != nil) {
+        return [shortcutIcon imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+    }
     UIImage *glyph = [UIImage imageNamed:@"Icon"
                                 inBundle:[NSBundle bundleForClass:self.class]
            compatibleWithTraitCollection:nil];
@@ -1730,6 +1775,14 @@ static void SDCallSuperVoid(id self, SEL command) {
         glyph = [UIImage systemImageNamed:@"bolt.fill"];
     }
     return [glyph imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+- (UIImage *)selectedIconGlyph {
+    UIImage *shortcutIcon = SDSelectedShortcutIcon(60.0);
+    if (shortcutIcon != nil) {
+        return [shortcutIcon imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+    }
+    return [self iconGlyph];
 }
 
 - (UIColor *)selectedColor {
