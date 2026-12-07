@@ -1,0 +1,140 @@
+#import <Foundation/Foundation.h>
+#import <os/log.h>
+#import <notify.h>
+#import <sqlite3.h>
+
+// Reads the Shortcuts database and writes the names into the preferences
+// domain the settings page and the Control Center provider read. Runs as a
+// LaunchDaemon (User: mobile) and on demand with --once.
+//
+// The settings process and SpringBoard may both be refused the database, so
+// the scan lives here; whoever can read it writes the cache.
+
+#define SD_DOMAIN "com.shortcutdock.cc"
+#define SD_KNOWN_KEY "KnownShortcuts"
+#define SD_RESCAN_NOTIFICATION "com.shortcutdock.cc/rescan"
+#define SD_CHANGED_NOTIFICATION "com.shortcutdock.cc/changed"
+
+static os_log_t SDDaemonLogger(void) {
+    static os_log_t logger;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ logger = os_log_create(SD_DOMAIN, "Daemon"); });
+    return logger;
+}
+#define DLog(fmt, ...) os_log_with_type(SDDaemonLogger(), OS_LOG_TYPE_DEFAULT, fmt, ##__VA_ARGS__)
+
+static NSArray<NSString *> *SDQuery(sqlite3 *db, NSString *sql) {
+    NSMutableArray<NSString *> *rows = [NSMutableArray array];
+    sqlite3_stmt *statement = NULL;
+    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &statement, NULL) != SQLITE_OK) {
+        return rows;
+    }
+    while (sqlite3_step(statement) == SQLITE_ROW) {
+        const unsigned char *text = sqlite3_column_text(statement, 0);
+        if (text != NULL) {
+            [rows addObject:[NSString stringWithUTF8String:(const char *)text]];
+        }
+    }
+    sqlite3_finalize(statement);
+    return rows;
+}
+
+static NSArray<NSString *> *SDReadDatabase(void) {
+    NSArray<NSString *> *paths = @[
+        @"/var/mobile/Library/Shortcuts/Shortcuts.sqlite",
+        @"/private/var/mobile/Library/Shortcuts/Shortcuts.sqlite",
+    ];
+
+    for (NSString *path in paths) {
+        sqlite3 *db = NULL;
+        int rc = sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL);
+        if (rc != SQLITE_OK || db == NULL) {
+            DLog("open %{public}@ rc=%d err=%{public}s", path, rc,
+                 db ? sqlite3_errmsg(db) : "none");
+            if (db != NULL) {
+                sqlite3_close(db);
+            }
+            continue;
+        }
+
+        NSArray<NSString *> *tables =
+            SDQuery(db, @"SELECT name FROM sqlite_master WHERE type = 'table'");
+        NSMutableArray<NSString *> *ranked = [NSMutableArray array];
+        for (NSString *table in tables) {
+            NSString *upper = table.uppercaseString;
+            if ([upper containsString:@"SHORTCUT"]) {
+                [ranked insertObject:table atIndex:0];
+            } else if ([upper containsString:@"WORKFLOW"]) {
+                [ranked addObject:table];
+            }
+        }
+
+        NSMutableOrderedSet<NSString *> *names = [NSMutableOrderedSet orderedSet];
+        for (NSString *table in ranked) {
+            NSArray<NSString *> *columns =
+                SDQuery(db, [NSString stringWithFormat:@"PRAGMA table_info('%@')", table]);
+            if (![columns containsObject:@"ZNAME"]) {
+                continue;
+            }
+            BOOL tombstone = [columns containsObject:@"ZTOMBSTONE"];
+            NSString *sql = [NSString
+                stringWithFormat:@"SELECT DISTINCT ZNAME FROM '%@' WHERE ZNAME IS NOT NULL "
+                                 @"AND LENGTH(ZNAME) > 0%@",
+                                 table, tombstone ? @" AND (ZTOMBSTONE IS NULL OR ZTOMBSTONE = 0)" : @""];
+            for (NSString *raw in SDQuery(db, sql)) {
+                NSString *name = [raw stringByTrimmingCharactersInSet:
+                                          NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (name.length > 0) {
+                    [names addObject:name];
+                }
+            }
+        }
+        sqlite3_close(db);
+
+        DLog("db %{public}@ tables=%lu names=%lu", path, (unsigned long)tables.count,
+             (unsigned long)names.count);
+        if (names.count > 0) {
+            return [names.array sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+        }
+    }
+    return @[];
+}
+
+static void SDScanOnce(void) {
+    NSArray<NSString *> *names = SDReadDatabase();
+    if (names.count == 0) {
+        DLog("scan found nothing; cache left as it is");
+        return;
+    }
+    CFPreferencesSetAppValue(CFSTR(SD_KNOWN_KEY), (__bridge CFPropertyListRef)names,
+                             CFSTR(SD_DOMAIN));
+    CFPreferencesAppSynchronize(CFSTR(SD_DOMAIN));
+    notify_post(SD_CHANGED_NOTIFICATION);
+    DLog("cached %lu shortcut names", (unsigned long)names.count);
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        DLog("daemon start (uid=%d argc=%d)", (int)getuid(), argc);
+        SDScanOnce();
+
+        BOOL once = NO;
+        for (int index = 1; index < argc; index++) {
+            if (strcmp(argv[index], "--once") == 0) {
+                once = YES;
+            }
+        }
+        if (once) {
+            return 0;
+        }
+
+        int token = 0;
+        notify_register_dispatch(SD_RESCAN_NOTIFICATION, &token, dispatch_get_main_queue(),
+                                 ^(int tid) {
+                                   DLog("rescan requested");
+                                   SDScanOnce();
+                                 });
+        dispatch_main();
+    }
+    return 0;
+}

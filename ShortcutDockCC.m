@@ -40,6 +40,7 @@
 #define SD_PACKAGE_ID_NS @"com.shortcutdock.cc"
 #define SD_CHANGED_NOTIFICATION "com.shortcutdock.cc/changed"
 #define SD_CHANGED_NOTIFICATION_NS @"com.shortcutdock.cc/changed"
+#define SD_RELOAD_NOTIFICATION "com.opa334.ccsupport/ReloadProviders"
 
 #pragma mark - Logging
 
@@ -874,6 +875,9 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
                              CFSTR(SD_PACKAGE_ID));
     CFPreferencesAppSynchronize(CFSTR(SD_PACKAGE_ID));
     notify_post(SD_CHANGED_NOTIFICATION);
+    // CCSupport rebuilds its module list on this name, so a ticked shortcut
+    // shows up under Settings > Control Center without a respring.
+    notify_post(SD_RELOAD_NOTIFICATION);
     SDLog("setting %{public}@ written", key);
 }
 
@@ -931,41 +935,53 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     [haptics setProperty:SD_CHANGED_NOTIFICATION_NS forKey:@"PostNotification"];
     [rows addObject:haptics];
 
-    NSArray<NSString *> *databaseNames = SDDatabaseShortcutNames(YES);
-    NSArray<NSString *> *manualNames = SDManualShortcutNames();
+    // The names come from the preferences domain: the provider bundle, which
+    // runs inside SpringBoard, is the only part of this package that can read
+    // the Shortcuts database, and it writes them here (KnownShortcuts).
+    id knownValue = SDPreference(@"KnownShortcuts");
+    NSArray<NSString *> *knownNames =
+        [knownValue isKindOfClass:NSArray.class] ? (NSArray<NSString *> *)knownValue : @[];
+
     NSString *status;
-    if (databaseNames.count > 0) {
-        status = [NSString stringWithFormat:@"已从系统快捷指令库读到 %lu 个；手动名单 %lu 个。",
-                                            (unsigned long)databaseNames.count,
-                                            (unsigned long)manualNames.count];
+    if (knownNames.count > 0) {
+        NSUInteger enabled = 0;
+        for (NSString *name in knownNames) {
+            if (SDPreferenceBool([NSString stringWithFormat:@"Select:%@", name], NO)) {
+                enabled++;
+            }
+        }
+        status = [NSString stringWithFormat:@"共 %lu 个快捷指令，已勾选 %lu 个。"
+                                            @"勾选的每一条会在「设置 › 控制中心」里各自成为一个磁贴。",
+                                            (unsigned long)knownNames.count, (unsigned long)enabled];
     } else {
-        status = [NSString stringWithFormat:
-                               @"这个页面读不到系统快捷指令库（沙盒限制），现在用手动名单：%lu 个。"
-                               @"在下面一行一个写上快捷指令的名字，面板里就会出现。",
-                               (unsigned long)manualNames.count];
+        status = @"还没读到快捷指令名单。先打开一次控制中心（让 SpringBoard 读一次库），"
+                 @"再回到这里点「刷新名单」。";
     }
-    PSSpecifier *statusGroup = [PSSpecifier groupSpecifierWithName:@"状态"];
+    PSSpecifier *statusGroup = [PSSpecifier groupSpecifierWithName:@"快捷指令"];
     [statusGroup setProperty:status forKey:@"footerText"];
     [rows addObject:statusGroup];
 
-    PSSpecifier *manualGroup = [PSSpecifier groupSpecifierWithName:@"手动名单"];
-    [manualGroup setProperty:@"一行一个快捷指令的名字；用逗号分隔也可以。名字要和「快捷指令」App 里显示的一致。"
+    PSSpecifier *listGroup = [PSSpecifier groupSpecifierWithName:@"勾选要加到控制中心的快捷指令"];
+    [listGroup setProperty:@"勾选后去「设置 › 控制中心」把对应磁贴加进去；点磁贴直接运行那一条。"
                       forKey:@"footerText"];
-    [rows addObject:manualGroup];
+    [rows addObject:listGroup];
 
-    PSSpecifier *manual = [PSSpecifier preferenceSpecifierNamed:@"快捷指令名字"
-                                                         target:self
-                                                            set:setter
-                                                            get:getter
-                                                         detail:Nil
-                                                           cell:SDPSCellEditText
-                                                           edit:Nil];
-    [manual setProperty:@"ExtraShortcuts" forKey:@"key"];
-    [manual setProperty:@"ExtraShortcuts" forKey:@"id"];
-    [manual setProperty:@"" forKey:@"default"];
-    [manual setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
-    [manual setProperty:SD_CHANGED_NOTIFICATION_NS forKey:@"PostNotification"];
-    [rows addObject:manual];
+    for (NSString *name in knownNames) {
+        PSSpecifier *row = [PSSpecifier preferenceSpecifierNamed:name
+                                                          target:self
+                                                             set:setter
+                                                             get:getter
+                                                          detail:Nil
+                                                            cell:SDPSCellSwitch
+                                                            edit:Nil];
+        NSString *key = [NSString stringWithFormat:@"Select:%@", name];
+        [row setProperty:key forKey:@"key"];
+        [row setProperty:key forKey:@"id"];
+        [row setProperty:@NO forKey:@"default"];
+        [row setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
+        [row setProperty:SD_CHANGED_NOTIFICATION_NS forKey:@"PostNotification"];
+        [rows addObject:row];
+    }
 
     [rows addObject:[PSSpecifier emptyGroupSpecifier]];
 
@@ -981,7 +997,7 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     SDSetButtonAction(preview, @selector(previewTapped));
     [rows addObject:preview];
 
-    PSSpecifier *reload = [PSSpecifier preferenceSpecifierNamed:@"重新读取快捷指令"
+    PSSpecifier *reload = [PSSpecifier preferenceSpecifierNamed:@"刷新名单"
                                                          target:self
                                                             set:NULL
                                                             get:NULL
@@ -1016,7 +1032,9 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 
 - (void)reloadTapped {
     SDLog("settings reload tapped");
-    SDDatabaseShortcutNames(YES);
+    // Ask the daemon to read the database again, then rebuild the rows.
+    notify_post("com.shortcutdock.cc/rescan");
+    _rows = nil;
     [self reloadSpecifiers];
 }
 

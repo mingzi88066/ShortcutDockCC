@@ -17,7 +17,8 @@ set -eu
 cd "${APELIN_PROJECT_ROOT:?}"
 
 stage="$(mktemp -d "${TMPDIR:?}stage.XXXXXX")"
-trap 'rm -rf -- "${stage:?}"' EXIT
+work="$(mktemp -d "${TMPDIR:?}work.XXXXXX")"
+trap 'rm -rf -- "${stage:?}" "${work:?}"' EXIT
 
 case "${APELIN_BOOTSTRAP:?}" in
 roothide) archs="arm64e" ;;
@@ -26,12 +27,12 @@ rootless) archs="arm64 arm64e" ;;
 esac
 
 bundle="${stage:?}${APELIN_PREFIX}/Library/ControlCenter/Bundles/ShortcutDockCC.bundle"
-mkdir -p "${bundle:?}" "${stage:?}/DEBIAN" "${stage:?}/obj"
+mkdir -p "${bundle:?}" "${stage:?}/DEBIAN"
 
 built=""
 for arch in ${archs:?}; do
-	obj="${stage:?}/obj/ShortcutDockCC-${arch:?}.o"
-	lib="${stage:?}/obj/ShortcutDockCC-${arch:?}.dylib"
+	obj="${work:?}/ShortcutDockCC-${arch:?}.o"
+	lib="${work:?}/ShortcutDockCC-${arch:?}.dylib"
 	clang -arch "${arch}" -fobjc-arc -O2 -Wno-deprecated-declarations \
 		-DAPELIN_BUILD_ID="\"${APELIN_BUILD_ID:?}\"" \
 		-c ShortcutDockCC.m -o "${obj:?}"
@@ -56,6 +57,59 @@ for file in ShortcutDockCC/Resources/*.png; do
 	cp "${file:?}" "${bundle:?}/"
 done
 chmod 0644 "${bundle:?}/Info.plist" "${bundle:?}"/*.png
+
+# CCSupport module provider: registers one Control Center tile per selected
+# shortcut (apelin-external-build keeps it in the same package).
+provider="${stage:?}${APELIN_PREFIX}/Library/Application Support/CCSupport/ShortcutProvider.bundle"
+mkdir -p "${provider:?}"
+built=""
+for arch in ${archs:?}; do
+	obj="${work:?}/ShortcutProvider-${arch:?}.o"
+	lib="${work:?}/ShortcutProvider-${arch:?}.dylib"
+	clang -arch "${arch}" -fobjc-arc -O2 -Wno-deprecated-declarations \
+		-DAPELIN_BUILD_ID="\"${APELIN_BUILD_ID:?}\"" \
+		-c Probe/ShortcutProvider.m -o "${obj:?}"
+	clang -arch "${arch}" -dynamiclib \
+		-o "${lib:?}" "${obj:?}" \
+		-framework Foundation -framework UIKit -lsqlite3 \
+		-Wl,-undefined,dynamic_lookup
+	ldid -S "${lib:?}"
+	built="${built} ${lib:?}"
+done
+if [ "${APELIN_BOOTSTRAP:?}" = "rootless" ]; then
+	lipo -create ${built:?} -output "${provider:?}/ShortcutProvider"
+else
+	cp ${built:?} "${provider:?}/ShortcutProvider"
+fi
+chmod 0755 "${provider:?}/ShortcutProvider"
+cp Probe/Info.plist "${provider:?}/Info.plist"
+chmod 0644 "${provider:?}/Info.plist"
+
+# The LaunchDaemon that reads the Shortcuts database and caches the names.
+mkdir -p "${stage:?}${APELIN_PREFIX}/usr/bin" "${stage:?}${APELIN_PREFIX}/Library/LaunchDaemons"
+built=""
+for arch in ${archs:?}; do
+	obj="${work:?}/shortcutdockd-${arch:?}.o"
+	bin="${work:?}/shortcutdockd-${arch:?}"
+	clang -arch "${arch}" -fobjc-arc -O2 -Wno-deprecated-declarations \
+		-c Daemon/ShortcutDockDaemon.m -o "${obj:?}"
+	clang -arch "${arch}" -o "${bin:?}" "${obj:?}" \
+		-framework Foundation -lsqlite3 -Wl,-undefined,dynamic_lookup
+	ldid -SDaemon/ShortcutDockDaemon.entitlements "${bin:?}"
+	built="${built} ${bin:?}"
+done
+if [ "${APELIN_BOOTSTRAP:?}" = "rootless" ]; then
+	lipo -create ${built:?} -output "${stage:?}${APELIN_PREFIX}/usr/bin/shortcutdockd"
+else
+	cp ${built:?} "${stage:?}${APELIN_PREFIX}/usr/bin/shortcutdockd"
+fi
+chmod 0755 "${stage:?}${APELIN_PREFIX}/usr/bin/shortcutdockd"
+sed "s|@PREFIX@|${APELIN_PREFIX}|g" Daemon/com.shortcutdock.cc.daemon.plist \
+	> "${stage:?}${APELIN_PREFIX}/Library/LaunchDaemons/com.shortcutdock.cc.daemon.plist"
+chmod 0644 "${stage:?}${APELIN_PREFIX}/Library/LaunchDaemons/com.shortcutdock.cc.daemon.plist"
+sed "s|@PREFIX@|${APELIN_PREFIX}|g" Daemon/postinst.sh > "${stage:?}/DEBIAN/postinst"
+sed "s|@PREFIX@|${APELIN_PREFIX}|g" Daemon/prerm.sh > "${stage:?}/DEBIAN/prerm"
+chmod 0755 "${stage:?}/DEBIAN/postinst" "${stage:?}/DEBIAN/prerm"
 
 # The repository's control file, with the architecture the build targets.
 sed "s/^Architecture:.*/Architecture: ${APELIN_ARCHITECTURE:?}/" control \
