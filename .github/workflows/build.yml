@@ -1,0 +1,81 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  deb:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq make git curl xz-utils unzip perl fakeroot dpkg-dev file
+
+      - name: Set up Theos
+        run: |
+          set -euo pipefail
+          if [ ! -d "$HOME/theos" ]; then
+            git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          fi
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          test -d "$THEOS/makefiles"
+
+      - name: Install iPhone SDK
+        run: |
+          set -euo pipefail
+          mkdir -p "$THEOS/sdks"
+          if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
+            curl -fL --retry 5 --retry-delay 3 -o /tmp/sdk.tar.xz \
+              https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz
+            tar -xJf /tmp/sdk.tar.xz -C "$THEOS/sdks"
+          fi
+          ls "$THEOS/sdks"
+
+      - name: Provide ldid
+        run: |
+          set -euo pipefail
+          mkdir -p "$THEOS/bin"
+          curl -fL --retry 5 --retry-delay 3 -o "$THEOS/bin/ldid" \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64
+          chmod +x "$THEOS/bin/ldid"
+          "$THEOS/bin/ldid" 2>&1 | head -2
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          make clean
+          make package FINALPACKAGE=1
+          ls -l packages
+
+      - name: Stage artifact
+        run: |
+          mkdir -p out
+          cp packages/*.deb out/
+          dpkg-deb -I out/*.deb
+          dpkg-deb -c out/*.deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShortcutDockCC-deb
+          path: out/*.deb
+          if-no-files-found: error
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v1.0.0"
+          gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create "$tag" out/*.deb \
+            --title "Shortcut Dock CC 1.0.0 (rootless / roothide)" \
+            --notes "Control Center tile that lists your Shortcuts and runs the one you tap. Install the .deb with Sileo / Zebra on a rootless or roothide jailbreak with CCSupport, run sbreload, then add the module in Settings > Control Center."
