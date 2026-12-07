@@ -62,7 +62,7 @@ done
 chmod 0644 "${bundle:?}/Info.plist" "${bundle:?}"/*.png
 
 # CCSupport module provider: seven tiles, one per slot.
-provider="${stage:?}${APELIN_PREFIX}/Library/Application Support/CCSupport/ShortcutProvider.bundle"
+provider="${stage:?}${APELIN_PREFIX}/Library/ControlCenter/CCSupport_Providers/ShortcutProvider.bundle"
 mkdir -p "${provider:?}"
 built=""
 for arch in ${archs:?}; do
