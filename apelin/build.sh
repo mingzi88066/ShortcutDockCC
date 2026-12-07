@@ -19,7 +19,7 @@ cd "${APELIN_PROJECT_ROOT:?}"
 if [ -f Probe/.target-plus ]; then
 	pkg_id="com.shortcutdock.plus"
 	pkg_name="Shortcut Dock CC Plus"
-	pkg_version="1.4.0"
+	pkg_version="1.4.1"
 	bundle_dir="ShortcutDockPlus.bundle"
 	executable="ShortcutDockPlus"
 	daemon_bin="shortcutdockplusd"
@@ -50,6 +50,20 @@ esac
 bundle="${stage:?}${APELIN_PREFIX}/Library/ControlCenter/Bundles/${bundle_dir:?}"
 mkdir -p "${bundle:?}" "${stage:?}/DEBIAN"
 
+# Two bundles in one process must not declare the same Objective-C classes.
+# The Plus target is the same source with every class renamed.
+source="ShortcutDockCC.m"
+if [ "${pkg_id:?}" = "com.shortcutdock.plus" ]; then
+	source="${work:?}/ShortcutDockPlus.m"
+	sed -e 's/\bShortcutDockCC\b/ShortcutDockPlus/g' \
+		-e 's/\bSDTileCell\b/SDPTileCell/g' \
+		-e 's/\bSDPanelController\b/SDPPanelController/g' \
+		-e 's/\bSDShortcutPickerController\b/SDPShortcutPickerController/g' \
+		-e 's/\bSDRootListController\b/SDPRootListController/g' \
+		-e 's/\bSDTileButtonController\b/SDPTileButtonController/g' \
+		ShortcutDockCC.m > "${source:?}"
+fi
+
 built=""
 for arch in ${archs:?}; do
 	obj="${work:?}/module-${arch:?}.o"
@@ -57,7 +71,7 @@ for arch in ${archs:?}; do
 	clang -arch "${arch}" -fobjc-arc -O2 -Wno-deprecated-declarations \
 		-DAPELIN_BUILD_ID="\"${APELIN_BUILD_ID:?}\"" \
 		-DSD_PACKAGE_ID="\"${pkg_id:?}\"" \
-		-c ShortcutDockCC.m -o "${obj:?}"
+		-c "${source:?}" -o "${obj:?}"
 	clang -arch "${arch}" -dynamiclib \
 		-o "${lib:?}" "${obj:?}" \
 		-F "${SDKROOT:?}/System/Library/PrivateFrameworks" \
