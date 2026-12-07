@@ -39,6 +39,24 @@ static NSArray<NSString *> *SDQuery(sqlite3 *db, NSString *sql) {
     return rows;
 }
 
+static NSArray<NSString *> *SDColumnNames(sqlite3 *db, NSString *table) {
+    NSMutableArray<NSString *> *columns = [NSMutableArray array];
+    sqlite3_stmt *statement = NULL;
+    NSString *sql = [NSString stringWithFormat:@"SELECT * FROM \"%@\" LIMIT 0", table];
+    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &statement, NULL) != SQLITE_OK) {
+        return columns;
+    }
+    int count = sqlite3_column_count(statement);
+    for (int index = 0; index < count; index++) {
+        const char *name = sqlite3_column_name(statement, index);
+        if (name != NULL) {
+            [columns addObject:[NSString stringWithUTF8String:name]];
+        }
+    }
+    sqlite3_finalize(statement);
+    return columns;
+}
+
 static NSArray<NSString *> *SDReadDatabase(void) {
     NSArray<NSString *> *paths = @[
         @"/var/mobile/Library/Shortcuts/Shortcuts.sqlite",
@@ -71,8 +89,7 @@ static NSArray<NSString *> *SDReadDatabase(void) {
 
         NSMutableOrderedSet<NSString *> *names = [NSMutableOrderedSet orderedSet];
         for (NSString *table in ranked) {
-            NSArray<NSString *> *columns =
-                SDQuery(db, [NSString stringWithFormat:@"PRAGMA table_info('%@')", table]);
+            NSArray<NSString *> *columns = SDColumnNames(db, table);
             if (![columns containsObject:@"ZNAME"]) {
                 continue;
             }
@@ -93,6 +110,17 @@ static NSArray<NSString *> *SDReadDatabase(void) {
 
         DLog("db %{public}@ tables=%lu names=%lu", path, (unsigned long)tables.count,
              (unsigned long)names.count);
+        if (names.count == 0) {
+            DLog("tables: %{public}@", [tables componentsJoinedByString:@" | "]);
+            for (NSString *table in tables) {
+                if ([table isEqualToString:@"ZSHORTCUT"] ||
+                    [table isEqualToString:@"ZLIBRARY"]) {
+                    NSArray<NSString *> *columns = SDColumnNames(db, table);
+                    DLog("columns %{public}@: %{public}@", table,
+                         [columns componentsJoinedByString:@","]);
+                }
+            }
+        }
         if (names.count > 0) {
             return [names.array sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
         }
