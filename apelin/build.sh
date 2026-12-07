@@ -19,11 +19,12 @@ cd "${APELIN_PROJECT_ROOT:?}"
 if [ -f Probe/.target-plus ]; then
 	pkg_id="com.shortcutdock.plus"
 	pkg_name="Shortcut Dock CC Plus"
-	pkg_version="1.4.1"
+	pkg_version="1.4.2"
 	bundle_dir="ShortcutDockPlus.bundle"
 	executable="ShortcutDockPlus"
 	daemon_bin="shortcutdockplusd"
 	daemon_label="com.shortcutdock.plus.daemon"
+	root_list_controller="SDPRootListController"
 else
 	pkg_id=""
 	pkg_name=""
@@ -32,6 +33,7 @@ else
 	executable="ShortcutDockCC"
 	daemon_bin="shortcutdockd"
 	daemon_label="com.shortcutdock.cc.daemon"
+	root_list_controller="SDRootListController"
 	pkg_id="com.shortcutdock.cc"
 	pkg_name="Shortcut Dock CC"
 	pkg_version="1.3.25"
@@ -93,6 +95,7 @@ sed -e "s|<string>com.shortcutdock.cc</string>|<string>${pkg_id:?}</string>|" \
 	-e "s|<string>ShortcutDockCC</string>|<string>${executable:?}</string>|g" \
 	-e "s|<string>快捷指令面板</string>|<string>快捷指令面板 Plus</string>|" \
 	-e "s|<string>1.1.0</string>|<string>${pkg_version:?}</string>|g" \
+	-e "s|<string>SDRootListController</string>|<string>${root_list_controller:?}</string>|" \
 	ShortcutDockCC/Resources/Info.plist > "${bundle:?}/Info.plist"
 cp ShortcutDockCC/Resources/Root.plist "${bundle:?}/Root.plist"
 for file in ShortcutDockCC/Resources/*.png; do
