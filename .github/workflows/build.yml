@@ -10,50 +10,67 @@ permissions:
 
 jobs:
   deb:
-    runs-on: macos-14
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Theos
+      - name: Install toolchain
         run: |
-          set -euo pipefail
-          if [ ! -d "$HOME/theos/makefiles" ]; then
-            git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
-          fi
-          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
-          test -d "$HOME/theos/makefiles"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld python3 xz-utils dpkg-dev
 
-      - name: Install iPhoneOS 16.5 SDK
+      - name: Fetch iPhoneOS 16.5 SDK
         run: |
           set -euo pipefail
-          mkdir -p "$THEOS/sdks"
-          if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
-            curl -fL --retry 5 --retry-delay 3 -o /tmp/sdk.tar.xz \
-              https://github.com/theos/sdks/releases/download/master/iPhoneOS16.5.sdk.tar.xz
-            tar -xJf /tmp/sdk.tar.xz -C "$THEOS/sdks"
-          fi
-          ls "$THEOS/sdks"
+          mkdir -p "$HOME/sdk"
+          curl -fL --retry 5 --retry-delay 3 -o /tmp/sdk.tar.xz \
+            https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz
+          tar -xJf /tmp/sdk.tar.xz -C "$HOME/sdk"
+          test -d "$HOME/sdk/iPhoneOS16.5.sdk"
 
-      - name: Provide ldid
+      - name: Fetch ldid
         run: |
           set -euo pipefail
-          brew install ldid
-          which ldid && ldid 2>&1 | head -2 || true
+          curl -fL --retry 5 --retry-delay 3 -o /tmp/ldid \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64
+          chmod +x /tmp/ldid
+          /tmp/ldid 2>&1 | head -2 || true
 
-      - name: Build
+      - name: Build bundle
         run: |
           set -euo pipefail
-          make clean
-          make package FINALPACKAGE=1
-          ls -l packages
+          SDK="$HOME/sdk/iPhoneOS16.5.sdk"
+          mkdir -p build
+          for arch in arm64 arm64e; do
+            clang -target "$arch-apple-ios15.0" -isysroot "$SDK" -fobjc-arc -O2 \
+              -Wno-deprecated-declarations -c ShortcutDockCC.m -o "build/$arch.o"
+            ld64.lld -dylib -arch "$arch" -platform_version ios 15.0 15.0 \
+              -syslibroot "$SDK" -o "build/$arch.dylib" "build/$arch.o" \
+              -framework Foundation -framework UIKit -lsqlite3 -lSystem \
+              -undefined dynamic_lookup
+            /tmp/ldid -S "build/$arch.dylib"
+          done
+          python3 scripts/make_fat.py build/arm64.dylib build/arm64e.dylib build/ShortcutDockCC
+          file build/ShortcutDockCC
 
-      - name: Stage artifact
+      - name: Package deb
         run: |
           set -euo pipefail
+          root=build/root
+          bundle="$root/var/jb/Library/ControlCenter/Bundles/ShortcutDockCC.bundle"
+          rm -rf "$root"
+          mkdir -p "$bundle" "$root/DEBIAN"
+          cp build/ShortcutDockCC "$bundle/"
+          chmod 755 "$bundle/ShortcutDockCC"
+          cp ShortcutDockCC/Resources/* "$bundle/"
+          cp control "$root/DEBIAN/control"
+          printf '#!/bin/sh\nif command -v killall >/dev/null 2>&1; then\n  (sleep 1; killall -9 SpringBoard) >/dev/null 2>&1 &\nfi\nexit 0\n' > "$root/DEBIAN/postinst"
+          chmod 755 "$root/DEBIAN/postinst"
           mkdir -p out
-          cp packages/*.deb out/
-          dpkg-deb -I out/*.deb || true
-          dpkg-deb -c out/*.deb || true
+          dpkg-deb --root-owner-group -Zxz --build "$root" \
+            "out/com.shortcutdock.cc_1.0.0_iphoneos-arm64.deb"
+          dpkg-deb -I out/*.deb
+          dpkg-deb -c out/*.deb
 
       - uses: actions/upload-artifact@v4
         with:
@@ -68,7 +85,6 @@ jobs:
         run: |
           set -euo pipefail
           tag="v1.0.0"
-          gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
-          gh release create "$tag" out/*.deb \
-            --title "Shortcut Dock CC 1.0.0 (rootless / roothide)" \
-            --notes "Control Center module that opens a panel listing every Shortcut and runs the one you tap. Install the .deb with Sileo / Zebra on a rootless or roothide jailbreak with CCSupport, run sbreload, then add the module in Settings > Control Center."
+          gh release view "$tag" >/dev/null 2>&1 || \
+            gh release create "$tag" --title "Shortcut Dock CC 1.0.0" --notes "Control Center shortcut panel."
+          gh release upload "$tag" out/*.deb --clobber
