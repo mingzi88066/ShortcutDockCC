@@ -905,8 +905,26 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"快捷指令面板";
-    [self reloadSpecifiers];
-    SDLog("settings page loaded");
+
+    // CCSupport creates this controller with -init and no specifier, so
+    // PSListController never installs what -specifiers returns: the table then
+    // renders an empty page. Hand the rows to the framework directly.
+    NSArray *rows = [self specifiers];
+    NSMutableArray *installed = [rows mutableCopy];
+    if ([self respondsToSelector:@selector(setSpecifiers:)]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setSpecifiers:), installed);
+    } else {
+        [self setValue:installed forKey:@"_specifiers"];
+    }
+    @try {
+        UITableView *table = [self valueForKey:@"table"];
+        if ([table isKindOfClass:UITableView.class]) {
+            [table reloadData];
+        }
+    } @catch (__unused NSException *exception) {
+    }
+
+    SDLog("settings page loaded, installed %lu rows", (unsigned long)installed.count);
 }
 
 // Records what the framework actually holds, so a blank page can be told
@@ -922,10 +940,12 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     }
 
     NSInteger tableRows = -1;
+    NSInteger sections = -1;
     @try {
         UITableView *table = [self valueForKey:@"table"];
         if ([table isKindOfClass:UITableView.class]) {
             tableRows = [table numberOfRowsInSection:0];
+            sections = [table numberOfSections];
         }
     } @catch (__unused NSException *exception) {
     }
@@ -934,9 +954,10 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     NSUInteger known = [knownValue isKindOfClass:NSArray.class]
                            ? [(NSArray *)knownValue count]
                            : 0;
-    NSString *debug = [NSString stringWithFormat:@"rows=%lu table=%ld known=%lu",
+    NSString *debug = [NSString stringWithFormat:@"rows=%lu table=%ld sections=%ld known=%lu",
                                                  (unsigned long)specifierCount,
-                                                 (long)tableRows, (unsigned long)known];
+                                                 (long)tableRows, (long)sections,
+                                                 (unsigned long)known];
     SDLog("settings view appeared: %{public}@", debug);
     CFPreferencesSetAppValue(CFSTR("SettingsDebug"), (__bridge CFPropertyListRef)debug,
                              CFSTR(SD_PACKAGE_ID));
