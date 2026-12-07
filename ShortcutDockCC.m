@@ -91,7 +91,9 @@ __attribute__((weak_import))
 
 enum {
     SDPSCellGroup = 0,
+    SDPSCellLinkCell = 1,
     SDPSCellLinkList = 2,
+    SDPSCellRadio = 3,
     SDPSCellSwitch = 6,
     SDPSCellEditText = 8,
     SDPSCellButton = 13,
@@ -322,6 +324,7 @@ static UIColor *SDDarker(UIColor *color, CGFloat delta) {
 #pragma mark - Running a shortcut
 
 static void SDRunShortcut(NSString *name, id context);
+static NSArray<NSString *> *SDKnownShortcutNames(void);
 
 // Set by -setContentModuleContext: when Control Center hands the module its
 // context, and what the module uses to launch the shortcut.
@@ -803,18 +806,36 @@ static void SDOpenURLThroughWorkspace(NSURL *url) {
     }
 }
 
+static void SDWriteDebug(NSString *key, NSString *value) {
+    CFPreferencesSetAppValue((__bridge CFStringRef)key,
+                             (__bridge CFPropertyListRef)value,
+                             CFSTR(SD_PACKAGE_ID));
+    CFPreferencesAppSynchronize(CFSTR(SD_PACKAGE_ID));
+}
+
 static void SDRunShortcut(NSString *name, id context) {
     if (name.length == 0) {
+        NSArray<NSString *> *known = SDKnownShortcutNames();
+        name = known.firstObject;
+    }
+    SDWriteDebug(@"LastTap",
+                 [NSString stringWithFormat:@"%@ name=%@",
+                                            [NSDate date].description,
+                                            name ?: @"(nil)"]);
+    if (name.length == 0) {
+        SDWriteDebug(@"LastOpenError", @"no shortcut name");
         return;
     }
     NSURLComponents *components =
         [NSURLComponents componentsWithString:@"shortcuts://run-shortcut"];
     if (components == nil) {
+        SDWriteDebug(@"LastOpenError", @"no url components");
         return;
     }
     components.queryItems = @[ [NSURLQueryItem queryItemWithName:@"name" value:name] ];
     NSURL *url = components.URL;
     if (url == nil) {
+        SDWriteDebug(@"LastOpenError", @"no url");
         return;
     }
     SDLog("run %{public}@", name);
@@ -823,8 +844,26 @@ static void SDRunShortcut(NSString *name, id context) {
     if (context != nil && [context respondsToSelector:opener]) {
         ((void (*)(id, SEL, id, id))objc_msgSend)(context, opener, url, ^(BOOL ok) {
           SDLog("context open ok=%d", (int)ok);
+          if (!ok) {
+              SDOpenURLThroughWorkspace(url);
+          }
         });
         return;
+    }
+
+    // SpringBoard: LSApplicationWorkspace launches the Shortcuts app directly;
+    // UIApplication's openURL: answers NO for a URL no scene handles.
+    Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+    id workspace = workspaceClass ? ((id(*)(id, SEL))objc_msgSend)(
+        workspaceClass, NSSelectorFromString(@"defaultWorkspace")) : nil;
+    SEL workspaceOpener = NSSelectorFromString(@"openURL:");
+    if (workspace != nil && [workspace respondsToSelector:workspaceOpener]) {
+        BOOL ok = ((BOOL(*)(id, SEL, id))objc_msgSend)(workspace, workspaceOpener, url);
+        SDWriteDebug(@"LastOpenError",
+                     ok ? @"workspace ok" : @"workspace refused");
+        if (ok) {
+            return;
+        }
     }
 
     UIApplication *app = UIApplication.sharedApplication;
@@ -833,6 +872,7 @@ static void SDRunShortcut(NSString *name, id context) {
         ((void (*)(id, SEL, id, id, id))objc_msgSend)(
             app, appOpener, url, @{}, ^(BOOL ok) {
               SDLog("app open ok=%d", (int)ok);
+              SDWriteDebug(@"LastOpenError", ok ? @"app ok" : @"app refused");
               if (!ok) {
                   SDOpenURLThroughWorkspace(url);
               }
@@ -840,6 +880,7 @@ static void SDRunShortcut(NSString *name, id context) {
         return;
     }
 
+    SDWriteDebug(@"LastOpenError", @"no opener available");
     SDOpenURLThroughWorkspace(url);
 }
 
@@ -859,11 +900,83 @@ static void SDTileRunSelected(id context) {
 // in Info.plist (CCSPreferencesRootListController) once Settings has loaded
 // this bundle, so it has to exist as a real class in the binary.
 
+static NSArray<NSString *> *SDKnownShortcutNames(void) {
+    id value = SDPreference(@"KnownShortcuts");
+    return [value isKindOfClass:NSArray.class] ? (NSArray<NSString *> *)value : @[];
+}
+
 @interface SDRootListController : PSListController
 @end
 
 // A button row's action: PSSpecifier has -setButtonAction:; when it does not,
 // the string property is what PSListController's plist loader would leave.
+@interface SDShortcutPickerController : PSListController
+@end
+
+@implementation SDShortcutPickerController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"快捷指令";
+    NSMutableArray *installed = [[self specifiers] mutableCopy];
+    if ([self respondsToSelector:@selector(setSpecifiers:)]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setSpecifiers:), installed);
+    } else {
+        [self setValue:installed forKey:@"_specifiers"];
+    }
+    @try {
+        UITableView *table = [self valueForKey:@"table"];
+        if ([table isKindOfClass:UITableView.class]) {
+            [table reloadData];
+        }
+    } @catch (__unused NSException *exception) {
+    }
+    SDLog("picker loaded with %lu rows", (unsigned long)installed.count);
+}
+
+- (NSArray *)specifiers {
+    NSMutableArray *rows = [NSMutableArray array];
+    if (NSClassFromString(@"PSSpecifier") == Nil) {
+        return rows;
+    }
+    for (NSString *name in SDKnownShortcutNames()) {
+        PSSpecifier *row = [PSSpecifier preferenceSpecifierNamed:name
+                                                          target:self
+                                                             set:@selector(setPreferenceValue:specifier:)
+                                                             get:@selector(readPreferenceValue:)
+                                                          detail:Nil
+                                                            cell:SDPSCellRadio
+                                                            edit:Nil];
+        [row setProperty:@"SelectedShortcut" forKey:@"key"];
+        [row setProperty:name forKey:@"value"];
+        [row setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
+        [rows addObject:row];
+    }
+    return rows;
+}
+
+- (id)readPreferenceValue:(PSSpecifier *)specifier {
+    return SDSelectedShortcut() ?: @"";
+}
+
+- (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
+    NSString *name = [specifier propertyForKey:@"value"];
+    if (name.length == 0) {
+        return;
+    }
+    CFPreferencesSetAppValue(CFSTR("SelectedShortcut"), (__bridge CFPropertyListRef)name,
+                             CFSTR(SD_PACKAGE_ID));
+    CFPreferencesAppSynchronize(CFSTR(SD_PACKAGE_ID));
+    notify_post(SD_CHANGED_NOTIFICATION);
+    SDLog("shortcut selected: %{public}@", name);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                     [self.navigationController popViewControllerAnimated:YES];
+                   });
+}
+
+@end
+
 static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     SEL setter = NSSelectorFromString(@"setButtonAction:");
     if ([specifier respondsToSelector:setter]) {
@@ -1016,20 +1129,22 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     [rows addObject:listGroup];
 
     if (knownNames.count > 0) {
-        PSSpecifier *choice = [PSSpecifier preferenceSpecifierNamed:@"当前快捷指令"
-                                                             target:self
-                                                                set:setter
-                                                                get:getter
-                                                             detail:Nil
-                                                               cell:SDPSCellLinkList
-                                                               edit:Nil];
+        NSString *current = SDSelectedShortcut() ?: knownNames.firstObject;
+        PSSpecifier *choice = [PSSpecifier
+            preferenceSpecifierNamed:[NSString stringWithFormat:@"当前快捷指令：%@", current]
+                              target:self
+                                 set:NULL
+                                 get:NULL
+                              detail:Nil
+                                cell:SDPSCellLinkCell
+                                edit:Nil];
         [choice setProperty:@"SelectedShortcut" forKey:@"key"];
         [choice setProperty:@"SelectedShortcut" forKey:@"id"];
-        [choice setProperty:knownNames.firstObject forKey:@"default"];
         [choice setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
-        [choice setProperty:knownNames forKey:@"values"];
-        [choice setProperty:knownNames forKey:@"titles"];
         [choice setProperty:@YES forKey:@"enabled"];
+        // Our own picker: the system's PSListItemsController relies on the
+        // framework installing _specifiers, which it does not do here.
+        [choice setProperty:(id)[SDShortcutPickerController class] forKey:@"detail"];
         [rows addObject:choice];
     }
 
