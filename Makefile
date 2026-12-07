@@ -1,5 +1,5 @@
 FINALPACKAGE = 1
-THEOS_PACKAGE_SCHEME = roothide
+THEOS_PACKAGE_SCHEME = rootless
 TARGET = iphone:clang:latest:15.0
 ARCHS = arm64 arm64e
 

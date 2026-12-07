@@ -23,7 +23,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -d "$HOME/theos/makefiles" ]; then
-            git clone --recursive --depth 1 https://github.com/roothide/theos.git "$HOME/theos"
+            git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
           fi
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
           test -d "$HOME/theos/makefiles"
