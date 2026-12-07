@@ -18,6 +18,10 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld python3 xz-utils dpkg-dev
+          LD64="$(command -v ld64.lld || true)"
+          [ -n "$LD64" ] || LD64="$(ls /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null | head -1)"
+          test -n "$LD64"
+          echo "LD64=$LD64" >> "$GITHUB_ENV"
 
       - name: Fetch iPhoneOS 16.5 SDK
         run: |
@@ -44,7 +48,7 @@ jobs:
           for arch in arm64 arm64e; do
             clang -target "$arch-apple-ios15.0" -isysroot "$SDK" -fobjc-arc -O2 \
               -Wno-deprecated-declarations -c ShortcutDockCC.m -o "build/$arch.o"
-            ld64.lld -dylib -arch "$arch" -platform_version ios 15.0 15.0 \
+            "$LD64" -dylib -arch "$arch" -platform_version ios 15.0 15.0 \
               -syslibroot "$SDK" -o "build/$arch.dylib" "build/$arch.o" \
               -framework Foundation -framework UIKit -lsqlite3 -lSystem \
               -undefined dynamic_lookup
