@@ -1024,19 +1024,27 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 }
 
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
+    // A radio row carries the shortcut name in "value"; a switch row carries
+    // its boolean. Both land under "key".
+    NSString *name = [specifier propertyForKey:@"value"];
     NSString *key = [specifier propertyForKey:@"key"];
     if (key.length == 0) {
         return;
     }
+    id stored = [name isKindOfClass:NSString.class] ? name : value;
     CFPreferencesSetAppValue((__bridge CFStringRef)key,
-                             (__bridge CFPropertyListRef)value,
+                             (__bridge CFPropertyListRef)stored,
                              CFSTR(SD_PACKAGE_ID));
     CFPreferencesAppSynchronize(CFSTR(SD_PACKAGE_ID));
     notify_post(SD_CHANGED_NOTIFICATION);
     // CCSupport rebuilds its module list on this name, so a ticked shortcut
     // shows up under Settings > Control Center without a respring.
     notify_post(SD_RELOAD_NOTIFICATION);
-    SDLog("setting %{public}@ written", key);
+    SDLog("setting %{public}@ written: %{public}@", key, [stored description]);
+    if ([key isEqualToString:@"SelectedShortcut"]) {
+        _rows = nil;
+        [self reloadSpecifiers];
+    }
 }
 
 - (void)viewDidLoad {
@@ -1153,25 +1161,34 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     [rows addObject:listGroup];
 
     if (knownNames.count > 0) {
-        NSString *current = SDSelectedShortcut() ?: knownNames.firstObject;
-        PSSpecifier *choice = [PSSpecifier
-            preferenceSpecifierNamed:[NSString stringWithFormat:@"当前快捷指令：%@", current]
-                              target:self
-                                 set:NULL
-                                 get:NULL
-                              detail:Nil
-                                cell:SDPSCellLinkCell
-                                edit:Nil];
-        [choice setProperty:@"SelectedShortcut" forKey:@"key"];
-        [choice setProperty:@"SelectedShortcut" forKey:@"id"];
-        [choice setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
-        [choice setProperty:@YES forKey:@"enabled"];
-        // Our own picker: the system's PSListItemsController relies on the
-        // framework installing _specifiers, which it does not do here.
-        [choice setProperty:(id)[SDShortcutPickerController class] forKey:@"detail"];
-        [rows addObject:choice];
+        // The selected one first, then the rest, so the current choice is at
+        // the top of a long list.
+        NSString *current = SDSelectedShortcut();
+        NSMutableArray<NSString *> *ordered = [NSMutableArray array];
+        if (current != nil && [knownNames containsObject:current]) {
+            [ordered addObject:current];
+        }
+        for (NSString *name in knownNames) {
+            if (![name isEqualToString:current]) {
+                [ordered addObject:name];
+            }
+        }
+        for (NSString *name in ordered) {
+            PSSpecifier *row = [PSSpecifier preferenceSpecifierNamed:name
+                                                              target:self
+                                                                 set:@selector(setPreferenceValue:specifier:)
+                                                                 get:@selector(readPreferenceValue:)
+                                                              detail:Nil
+                                                                cell:SDPSCellRadio
+                                                                edit:Nil];
+            [row setProperty:@"SelectedShortcut" forKey:@"key"];
+            [row setProperty:name forKey:@"value"];
+            [row setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
+            [rows addObject:row];
+        }
         SDWriteDebug(@"RootChoiceDetail",
-                     NSStringFromClass([choice propertyForKey:@"detail"]));
+                     [NSString stringWithFormat:@"inline radios=%lu",
+                                                (unsigned long)ordered.count]);
     }
 
     [rows addObject:[PSSpecifier emptyGroupSpecifier]];
