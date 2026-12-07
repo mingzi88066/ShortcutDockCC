@@ -10,21 +10,18 @@ permissions:
 
 jobs:
   deb:
-    runs-on: ubuntu-22.04
-    container:
-      image: theos/theos:latest
-      options: --user root
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
-      - name: Environment
+      - name: Set up Theos
         run: |
           set -euo pipefail
-          echo "THEOS=${THEOS:-/opt/theos}"
-          export THEOS="${THEOS:-/opt/theos}"
-          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
-          ls "$THEOS" || true
-          ls "$THEOS/sdks" || true
+          if [ ! -d "$HOME/theos/makefiles" ]; then
+            git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          fi
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          test -d "$HOME/theos/makefiles"
 
       - name: Install iPhoneOS 16.5 SDK
         run: |
@@ -32,12 +29,16 @@ jobs:
           mkdir -p "$THEOS/sdks"
           if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
             curl -fL --retry 5 --retry-delay 3 -o /tmp/sdk.tar.xz \
-              https://github.com/theos/sdks/releases/download/master/iPhoneOS16.5.sdk.tar.xz \
-              || curl -fL --retry 5 --retry-delay 3 -o /tmp/sdk.tar.xz \
-              https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz
+              https://github.com/theos/sdks/releases/download/master/iPhoneOS16.5.sdk.tar.xz
             tar -xJf /tmp/sdk.tar.xz -C "$THEOS/sdks"
           fi
           ls "$THEOS/sdks"
+
+      - name: Provide ldid
+        run: |
+          set -euo pipefail
+          brew install ldid
+          which ldid && ldid 2>&1 | head -2 || true
 
       - name: Build
         run: |
@@ -51,8 +52,8 @@ jobs:
           set -euo pipefail
           mkdir -p out
           cp packages/*.deb out/
-          dpkg-deb -I out/*.deb
-          dpkg-deb -c out/*.deb
+          dpkg-deb -I out/*.deb || true
+          dpkg-deb -c out/*.deb || true
 
       - uses: actions/upload-artifact@v4
         with:
