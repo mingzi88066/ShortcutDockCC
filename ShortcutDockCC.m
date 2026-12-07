@@ -90,7 +90,6 @@ __attribute__((weak_import))
 
 enum {
     SDPSCellGroup = 0,
-    SDPSCellLinkList = 2,
     SDPSCellSwitch = 6,
     SDPSCellEditText = 8,
     SDPSCellButton = 13,
@@ -284,15 +283,6 @@ static NSArray<NSString *> *SDShortcutNames(BOOL forceReload) {
     [names addObjectsFromArray:SDDatabaseShortcutNames(forceReload)];
     [names addObjectsFromArray:SDManualShortcutNames()];
     return [names.array sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
-}
-
-// The one shortcut the tile runs, chosen in the settings page.
-static NSString *SDSelectedShortcut(void) {
-    id value = SDPreference(@"SelectedShortcut");
-    if ([value isKindOfClass:NSString.class] && [(NSString *)value length] > 0) {
-        return (NSString *)value;
-    }
-    return nil;
 }
 
 #pragma mark - Palette
@@ -842,16 +832,6 @@ static void SDRunShortcut(NSString *name, id context) {
     SDOpenURLThroughWorkspace(url);
 }
 
-// A tile tap: run the shortcut the settings page currently has selected.
-static void SDTileRunSelected(id context) {
-    NSString *name = SDSelectedShortcut();
-    if (name.length == 0) {
-        SDLogErr("tile tapped with no shortcut selected in settings");
-        return;
-    }
-    SDRunShortcut(name, context);
-}
-
 #pragma mark - Settings page
 
 // A compiled PSListController subclass: CCSupport instantiates it by the name
@@ -971,7 +951,7 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
             }
         }
         status = [NSString stringWithFormat:@"共 %lu 个快捷指令，已勾选 %lu 个。"
-                                            @"控制中心的磁贴点一下就会运行选中的那一条。",
+                                            @"勾选的每一条会在「设置 › 控制中心」里各自成为一个磁贴。",
                                             (unsigned long)knownNames.count, (unsigned long)enabled];
     } else {
         status = @"还没读到快捷指令名单。先打开一次控制中心（让 SpringBoard 读一次库），"
@@ -981,27 +961,26 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     [statusGroup setProperty:status forKey:@"footerText"];
     [rows addObject:statusGroup];
 
-    PSSpecifier *listGroup = [PSSpecifier groupSpecifierWithName:@"磁贴运行的快捷指令"];
-    [listGroup setProperty:@"选一条；控制中心那个磁贴点一下就直接运行它。"
+    PSSpecifier *listGroup = [PSSpecifier groupSpecifierWithName:@"勾选要加到控制中心的快捷指令"];
+    [listGroup setProperty:@"勾选后去「设置 › 控制中心」把对应磁贴加进去；点磁贴直接运行那一条。"
                       forKey:@"footerText"];
     [rows addObject:listGroup];
 
-    if (knownNames.count > 0) {
-        PSSpecifier *choice = [PSSpecifier preferenceSpecifierNamed:@"当前快捷指令"
-                                                             target:self
-                                                                set:setter
-                                                                get:getter
-                                                             detail:Nil
-                                                               cell:SDPSCellLinkList
-                                                               edit:Nil];
-        [choice setProperty:@"SelectedShortcut" forKey:@"key"];
-        [choice setProperty:@"SelectedShortcut" forKey:@"id"];
-        [choice setProperty:knownNames.firstObject forKey:@"default"];
-        [choice setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
-        [choice setProperty:knownNames forKey:@"values"];
-        [choice setProperty:knownNames forKey:@"titles"];
-        [choice setProperty:@YES forKey:@"enabled"];
-        [rows addObject:choice];
+    for (NSString *name in knownNames) {
+        PSSpecifier *row = [PSSpecifier preferenceSpecifierNamed:name
+                                                          target:self
+                                                             set:setter
+                                                             get:getter
+                                                          detail:Nil
+                                                            cell:SDPSCellSwitch
+                                                            edit:Nil];
+        NSString *key = [NSString stringWithFormat:@"Select:%@", name];
+        [row setProperty:key forKey:@"key"];
+        [row setProperty:key forKey:@"id"];
+        [row setProperty:@NO forKey:@"default"];
+        [row setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
+        [row setProperty:SD_CHANGED_NOTIFICATION_NS forKey:@"PostNotification"];
+        [rows addObject:row];
     }
 
     [rows addObject:[PSSpecifier emptyGroupSpecifier]];
@@ -1155,7 +1134,7 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
             [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [generator impactOccurred];
     }
-    SDTileRunSelected(SDModuleContext);
+    SDOpenPanel(SDModuleContext);
 }
 
 @end
@@ -1197,7 +1176,7 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
             [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [generator impactOccurred];
     }
-    SDTileRunSelected(SDModuleContext);
+    SDOpenPanel(SDModuleContext);
     [self refreshState];
 }
 

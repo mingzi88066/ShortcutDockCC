@@ -93,11 +93,11 @@ static NSArray<NSString *> *SDReadDatabase(void) {
             if (![columns containsObject:@"ZNAME"]) {
                 continue;
             }
-            BOOL tombstone = [columns containsObject:@"ZTOMBSTONE"];
+            BOOL tombstone = [columns containsObject:@"ZTOMBSTONED"];
             NSString *sql = [NSString
                 stringWithFormat:@"SELECT DISTINCT ZNAME FROM '%@' WHERE ZNAME IS NOT NULL "
                                  @"AND LENGTH(ZNAME) > 0%@",
-                                 table, tombstone ? @" AND (ZTOMBSTONE IS NULL OR ZTOMBSTONE = 0)" : @""];
+                                 table, tombstone ? @" AND (ZTOMBSTONED IS NULL OR ZTOMBSTONED = 0)" : @""];
             for (NSString *raw in SDQuery(db, sql)) {
                 NSString *name = [raw stringByTrimmingCharactersInSet:
                                           NSCharacterSet.whitespaceAndNewlineCharacterSet];
