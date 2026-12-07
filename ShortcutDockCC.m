@@ -1138,15 +1138,12 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 
     NSString *status;
     if (knownNames.count > 0) {
-        NSUInteger enabled = 0;
-        for (NSString *name in knownNames) {
-            if (SDPreferenceBool([NSString stringWithFormat:@"Select:%@", name], NO)) {
-                enabled++;
-            }
-        }
-        status = [NSString stringWithFormat:@"共 %lu 个快捷指令，已勾选 %lu 个。"
-                                            @"控制中心的磁贴点一下就会运行选中的那一条。",
-                                            (unsigned long)knownNames.count, (unsigned long)enabled];
+        NSString *current = SDSelectedShortcut();
+        status = current != nil
+                     ? [NSString stringWithFormat:@"当前：%@（共 %lu 条）",
+                                                  current, (unsigned long)knownNames.count]
+                     : [NSString stringWithFormat:@"还没选，下面是全部 %lu 条。",
+                                                  (unsigned long)knownNames.count];
     } else {
         status = @"还没读到快捷指令名单。先打开一次控制中心（让 SpringBoard 读一次库），"
                  @"再回到这里点「刷新名单」。";
@@ -1174,16 +1171,21 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
             }
         }
         for (NSString *name in ordered) {
-            PSSpecifier *row = [PSSpecifier preferenceSpecifierNamed:name
-                                                              target:self
-                                                                 set:@selector(setPreferenceValue:specifier:)
-                                                                 get:@selector(readPreferenceValue:)
-                                                              detail:Nil
-                                                                cell:SDPSCellRadio
-                                                                edit:Nil];
+            BOOL isCurrent = [name isEqualToString:current];
+            PSSpecifier *row = [PSSpecifier
+                preferenceSpecifierNamed:isCurrent
+                                           ? [NSString stringWithFormat:@"✓ %@", name]
+                                           : name
+                                  target:self
+                                     set:NULL
+                                     get:NULL
+                                  detail:Nil
+                                    cell:SDPSCellButton
+                                    edit:Nil];
             [row setProperty:@"SelectedShortcut" forKey:@"key"];
             [row setProperty:name forKey:@"value"];
             [row setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
+            [row setProperty:@YES forKey:@"enabled"];
             [rows addObject:row];
         }
         SDWriteDebug(@"RootChoiceDetail",
@@ -1256,6 +1258,36 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     [self reloadSpecifiers];
 }
 
+- (void)tableView:(UITableView *)tableView
+    didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+
+    if ((NSUInteger)indexPath.row >= _rows.count) {
+        return;
+    }
+    PSSpecifier *specifier = _rows[(NSUInteger)indexPath.row];
+    NSString *name = [specifier propertyForKey:@"value"];
+    NSString *key = [specifier propertyForKey:@"key"];
+    if (![key isEqualToString:@"SelectedShortcut"] ||
+        ![name isKindOfClass:NSString.class] || name.length == 0) {
+        return;
+    }
+
+    CFPreferencesSetAppValue(CFSTR("SelectedShortcut"), (__bridge CFPropertyListRef)name,
+                             CFSTR(SD_PACKAGE_ID));
+    CFPreferencesAppSynchronize(CFSTR(SD_PACKAGE_ID));
+    notify_post(SD_CHANGED_NOTIFICATION);
+    SDWriteDebug(@"SelectedBy", name);
+    SDLog("shortcut selected: %{public}@", name);
+
+    _rows = nil;
+    [self reloadSpecifiers];
+    @try {
+        [tableView reloadData];
+    } @catch (__unused NSException *exception) {
+    }
+}
+
 - (void)openShortcutsTapped {
     UIApplication *app = UIApplication.sharedApplication;
     NSURL *url = [NSURL URLWithString:@"shortcuts://"];
@@ -1316,6 +1348,14 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
    forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_hit];
 
+    // The tile's own view may swallow the touch before the button sees it;
+    // a gesture on the controller's view catches it either way.
+    self.view.userInteractionEnabled = YES;
+    UITapGestureRecognizer *gesture =
+        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tapped)];
+    gesture.cancelsTouchesInView = NO;
+    [self.view addGestureRecognizer:gesture];
+
     SDLog("tile ready");
 }
 
@@ -1347,6 +1387,7 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 
 - (void)tapped {
     SDLog("tile control tapped");
+    SDWriteDebug(@"LastTap", @"tile control tapped");
     if (SDPreferenceBool(@"Haptics", YES)) {
         UIImpactFeedbackGenerator *generator =
             [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
