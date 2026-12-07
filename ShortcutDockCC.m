@@ -837,39 +837,65 @@ static NSString *SDShortcutUUID(NSString *name) {
 }
 
 static BOOL SDRunThroughWorkflowKit(NSString *name, NSString *identifier) {
+    NSMutableString *trace = [NSMutableString stringWithFormat:@"enter name=%@ uuid=%@",
+                                                       name ?: @"(nil)",
+                                                       identifier ?: @"nil"];
+    SDWriteDebug(@"LastRun", trace);
     if (identifier.length == 0) {
         return NO;
     }
+
     static void *workflowKit = NULL;
     if (workflowKit == NULL) {
         workflowKit = dlopen("/System/Library/PrivateFrameworks/WorkflowKit.framework/WorkflowKit",
                              RTLD_LAZY);
-        SDLog("WorkflowKit handle=%p", workflowKit);
     }
+    [trace appendFormat:@" dlopen=%@", workflowKit ? @"ok" : @"fail"];
+    SDWriteDebug(@"LastRun", trace);
+    if (workflowKit == NULL) {
+        SDWriteDebug(@"LastRunError", [NSString stringWithUTF8String:dlerror() ?: "dlopen failed"]);
+        return NO;
+    }
+
     Class clientClass = NSClassFromString(@"WFSpringBoardWorkflowRunnerClient");
+    [trace appendFormat:@" class=%@", clientClass ? @"ok" : @"fail"];
+    SDWriteDebug(@"LastRun", trace);
     if (clientClass == Nil) {
-        SDWriteDebug(@"LastRunError", @"no WFSpringBoardWorkflowRunnerClient");
+        SDWriteDebug(@"LastRunError", @"WFSpringBoardWorkflowRunnerClient missing");
         return NO;
     }
-    id client = ((id(*)(id, SEL))objc_msgSend)(clientClass, @selector(alloc));
-    client = ((id(*)(id, SEL, id))objc_msgSend)(client,
-                                                @selector(initWithWorkflowIdentifier:),
-                                                identifier);
-    if (client == nil) {
-        SDWriteDebug(@"LastRunError", @"client init returned nil");
+
+    @try {
+        id client = ((id(*)(id, SEL))objc_msgSend)(clientClass, @selector(alloc));
+        client = ((id(*)(id, SEL, id))objc_msgSend)(client,
+                                                    @selector(initWithWorkflowIdentifier:),
+                                                    identifier);
+        if (client == nil) {
+            SDWriteDebug(@"LastRunError", @"initWithWorkflowIdentifier: returned nil");
+            return NO;
+        }
+        [trace appendString:@" client=ok"];
+        SDWriteDebug(@"LastRun", trace);
+        SEL start = @selector(start);
+        if (![client respondsToSelector:start]) {
+            SDWriteDebug(@"LastRunError", @"client has no -start");
+            return NO;
+        }
+        SDRunnerClient = client;
+        ((void (*)(id, SEL))objc_msgSend)(client, start);
+        [trace appendString:@" started"];
+        SDWriteDebug(@"LastRun", trace);
+        SDLog("running via WorkflowKit: %{public}@", name);
+        return YES;
+    } @catch (NSException *exception) {
+        SDWriteDebug(@"LastRunError",
+                     [NSString stringWithFormat:@"exception %@: %@",
+                                                exception.name ?: @"?",
+                                                exception.reason ?: @"?"]);
         return NO;
     }
-    SEL start = @selector(start);
-    if (![client respondsToSelector:start]) {
-        SDWriteDebug(@"LastRunError", @"client has no -start");
-        return NO;
-    }
-    SDRunnerClient = client;
-    ((void (*)(id, SEL))objc_msgSend)(client, start);
-    SDWriteDebug(@"LastRun", [NSString stringWithFormat:@"wf %@ (%@)", identifier, name]);
-    SDLog("running via WorkflowKit: %{public}@", name);
-    return YES;
 }
+
 
 static void SDRunShortcut(NSString *name, id context) {
     if (name.length == 0) {
@@ -1313,9 +1339,14 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     [self reloadSpecifiers];
 }
 
+// Never push a child pane: every row acts in place.
+- (id)controllerForSpecifier:(PSSpecifier *)specifier {
+    return nil;
+}
+
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    [tableView deselectRowAtIndexPath:indexPath animated:NO];
 
     // Let the framework map the row; a hand-computed index drifts as soon as a
     // group row is counted differently.
