@@ -37,10 +37,12 @@
 #define APELIN_BUILD_ID "dev"
 #endif
 
+#ifndef SD_PACKAGE_ID
 #define SD_PACKAGE_ID "com.shortcutdock.cc"
-#define SD_PACKAGE_ID_NS @"com.shortcutdock.cc"
-#define SD_CHANGED_NOTIFICATION "com.shortcutdock.cc/changed"
-#define SD_CHANGED_NOTIFICATION_NS @"com.shortcutdock.cc/changed"
+#endif
+#define SD_PACKAGE_ID_NS @SD_PACKAGE_ID
+#define SD_CHANGED_NOTIFICATION SD_PACKAGE_ID "/changed"
+#define SD_CHANGED_NOTIFICATION_NS @SD_PACKAGE_ID "/changed"
 #define SD_RELOAD_NOTIFICATION "com.opa334.ccsupport/ReloadProviders"
 
 #pragma mark - Logging
@@ -933,7 +935,7 @@ static void SDDumpIconImage(UIImage *image) {
     @try {
         NSData *png = UIImagePNGRepresentation(image);
         if (png != nil) {
-            [png writeToFile:@"/var/mobile/Library/Preferences/com.shortcutdock.cc.icon.png"
+            [png writeToFile:@"/var/mobile/Library/Preferences/" @SD_PACKAGE_ID ".icon.png"
                    atomically:YES];
         }
     } @catch (__unused NSException *exception) {
@@ -1470,7 +1472,7 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 - (void)reloadTapped {
     SDLog("settings reload tapped");
     // Ask the daemon to read the database again, then rebuild the rows.
-    notify_post("com.shortcutdock.cc/rescan");
+    notify_post(SD_PACKAGE_ID "/rescan");
     _rows = nil;
     [self reloadSpecifiers];
 }

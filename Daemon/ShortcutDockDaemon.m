@@ -10,10 +10,13 @@
 // The settings process and SpringBoard may both be refused the database, so
 // the scan lives here; whoever can read it writes the cache.
 
-#define SD_DOMAIN "com.shortcutdock.cc"
+#ifndef SD_PACKAGE_ID
+#define SD_PACKAGE_ID "com.shortcutdock.cc"
+#endif
+#define SD_DOMAIN SD_PACKAGE_ID
 #define SD_KNOWN_KEY "KnownShortcuts"
-#define SD_RESCAN_NOTIFICATION "com.shortcutdock.cc/rescan"
-#define SD_CHANGED_NOTIFICATION "com.shortcutdock.cc/changed"
+#define SD_RESCAN_NOTIFICATION SD_PACKAGE_ID "/rescan"
+#define SD_CHANGED_NOTIFICATION SD_PACKAGE_ID "/changed"
 
 static os_log_t SDDaemonLogger(void) {
     static os_log_t logger;

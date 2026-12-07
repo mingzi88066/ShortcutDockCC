@@ -1,13 +1,13 @@
 #!/bin/sh
-# Build the ShortcutDockCC Control Center bundle and one .deb for the
-# bootstrap Apelin asked for. Run by apelin_project_build only: the
-# variables below come from it, and a build script with them empty would
-# write to / — so it stops first.
+# Build one Shortcut Dock package for the bootstrap Apelin asked for. The
+# script builds either the original bundle or the "Plus" one, chosen by a
+# marker file so the two can coexist as separate packages:
 #
-#   APELIN_BOOTSTRAP   roothide | rootless
-#   APELIN_ARCHITECTURE iphoneos-arm64e (roothide) | iphoneos-arm64 (rootless)
-#   APELIN_PREFIX      /var/jb for rootless, empty for roothide
-#   APELIN_PACKAGE_DIR empty folder outside the project, takes the .deb
+#   (none)                 com.shortcutdock.cc 1.3.25   ShortcutDockCC.bundle
+#   Probe/.target-plus     com.shortcutdock.plus 1.4.0  ShortcutDockPlus.bundle
+#
+# Run by apelin_project_build only: the variables below come from it, and a
+# build script with them empty would write to / — so it stops first.
 set -eu
 : "${APELIN_PACKAGE_DIR:?run this through apelin_project_build}"
 : "${APELIN_PROJECT_ROOT:?}" "${APELIN_BOOTSTRAP:?}" "${APELIN_ARCHITECTURE:?}"
@@ -15,6 +15,27 @@ set -eu
 : "${APELIN_PREFIX?}" # set, and empty on roothide
 
 cd "${APELIN_PROJECT_ROOT:?}"
+
+if [ -f Probe/.target-plus ]; then
+	pkg_id="com.shortcutdock.plus"
+	pkg_name="Shortcut Dock CC Plus"
+	pkg_version="1.4.0"
+	bundle_dir="ShortcutDockPlus.bundle"
+	executable="ShortcutDockPlus"
+	daemon_bin="shortcutdockplusd"
+	daemon_label="com.shortcutdock.plus.daemon"
+else
+	pkg_id=""
+	pkg_name=""
+	pkg_version=""
+	bundle_dir="ShortcutDockCC.bundle"
+	executable="ShortcutDockCC"
+	daemon_bin="shortcutdockd"
+	daemon_label="com.shortcutdock.cc.daemon"
+	pkg_id="com.shortcutdock.cc"
+	pkg_name="Shortcut Dock CC"
+	pkg_version="1.3.25"
+fi
 
 stage="$(mktemp -d "${TMPDIR:?}stage.XXXXXX")"
 work="$(mktemp -d "${TMPDIR:?}work.XXXXXX")"
@@ -26,15 +47,16 @@ rootless) archs="arm64 arm64e" ;;
 *) echo "unsupported bootstrap ${APELIN_BOOTSTRAP:?}" >&2; exit 1 ;;
 esac
 
-bundle="${stage:?}${APELIN_PREFIX}/Library/ControlCenter/Bundles/ShortcutDockCC.bundle"
+bundle="${stage:?}${APELIN_PREFIX}/Library/ControlCenter/Bundles/${bundle_dir:?}"
 mkdir -p "${bundle:?}" "${stage:?}/DEBIAN"
 
 built=""
 for arch in ${archs:?}; do
-	obj="${work:?}/ShortcutDockCC-${arch:?}.o"
-	lib="${work:?}/ShortcutDockCC-${arch:?}.dylib"
+	obj="${work:?}/module-${arch:?}.o"
+	lib="${work:?}/module-${arch:?}.dylib"
 	clang -arch "${arch}" -fobjc-arc -O2 -Wno-deprecated-declarations \
 		-DAPELIN_BUILD_ID="\"${APELIN_BUILD_ID:?}\"" \
+		-DSD_PACKAGE_ID="\"${pkg_id:?}\"" \
 		-c ShortcutDockCC.m -o "${obj:?}"
 	clang -arch "${arch}" -dynamiclib \
 		-o "${lib:?}" "${obj:?}" \
@@ -47,13 +69,17 @@ for arch in ${archs:?}; do
 done
 
 if [ "${APELIN_BOOTSTRAP:?}" = "rootless" ]; then
-	lipo -create ${built:?} -output "${bundle:?}/ShortcutDockCC"
+	lipo -create ${built:?} -output "${bundle:?}/${executable:?}"
 else
-	cp ${built:?} "${bundle:?}/ShortcutDockCC"
+	cp ${built:?} "${bundle:?}/${executable:?}"
 fi
-chmod 0755 "${bundle:?}/ShortcutDockCC"
+chmod 0755 "${bundle:?}/${executable:?}"
 
-cp ShortcutDockCC/Resources/Info.plist "${bundle:?}/Info.plist"
+sed -e "s|<string>com.shortcutdock.cc</string>|<string>${pkg_id:?}</string>|" \
+	-e "s|<string>ShortcutDockCC</string>|<string>${executable:?}</string>|g" \
+	-e "s|<string>快捷指令面板</string>|<string>快捷指令面板 Plus</string>|" \
+	-e "s|<string>1.1.0</string>|<string>${pkg_version:?}</string>|g" \
+	ShortcutDockCC/Resources/Info.plist > "${bundle:?}/Info.plist"
 cp ShortcutDockCC/Resources/Root.plist "${bundle:?}/Root.plist"
 for file in ShortcutDockCC/Resources/*.png; do
 	[ -f "${file:?}" ] || continue
@@ -61,8 +87,7 @@ for file in ShortcutDockCC/Resources/*.png; do
 done
 chmod 0644 "${bundle:?}/Info.plist" "${bundle:?}"/*.png
 
-# CCSupport module provider: seven tiles, one per slot. Create the file
-# Probe/.no-provider to build the package without it (single-tile fallback).
+# CCSupport module provider (off for now: Probe/.no-provider).
 if [ ! -f Probe/.no-provider ]; then
 	provider="${stage:?}${APELIN_PREFIX}/Library/ControlCenter/CCSupport_Providers/ShortcutProvider.bundle"
 	mkdir -p "${provider:?}"
@@ -92,9 +117,10 @@ fi
 mkdir -p "${stage:?}${APELIN_PREFIX}/usr/bin" "${stage:?}${APELIN_PREFIX}/Library/LaunchDaemons"
 built=""
 for arch in ${archs:?}; do
-	obj="${work:?}/shortcutdockd-${arch:?}.o"
-	bin="${work:?}/shortcutdockd-${arch:?}"
+	obj="${work:?}/daemon-${arch:?}.o"
+	bin="${work:?}/daemon-${arch:?}"
 	clang -arch "${arch}" -fobjc-arc -O2 -Wno-deprecated-declarations \
+		-DSD_PACKAGE_ID="\"${pkg_id:?}\"" \
 		-c Daemon/ShortcutDockDaemon.m -o "${obj:?}"
 	clang -arch "${arch}" -o "${bin:?}" "${obj:?}" \
 		-framework Foundation -lsqlite3 -Wl,-undefined,dynamic_lookup
@@ -102,21 +128,32 @@ for arch in ${archs:?}; do
 	built="${built} ${bin:?}"
 done
 if [ "${APELIN_BOOTSTRAP:?}" = "rootless" ]; then
-	lipo -create ${built:?} -output "${stage:?}${APELIN_PREFIX}/usr/bin/shortcutdockd"
+	lipo -create ${built:?} -output "${stage:?}${APELIN_PREFIX}/usr/bin/${daemon_bin:?}"
 else
-	cp ${built:?} "${stage:?}${APELIN_PREFIX}/usr/bin/shortcutdockd"
+	cp ${built:?} "${stage:?}${APELIN_PREFIX}/usr/bin/${daemon_bin:?}"
 fi
-chmod 0755 "${stage:?}${APELIN_PREFIX}/usr/bin/shortcutdockd"
-sed "s|@PREFIX@|${APELIN_PREFIX}|g" Daemon/com.shortcutdock.cc.daemon.plist \
-	> "${stage:?}${APELIN_PREFIX}/Library/LaunchDaemons/com.shortcutdock.cc.daemon.plist"
-chmod 0644 "${stage:?}${APELIN_PREFIX}/Library/LaunchDaemons/com.shortcutdock.cc.daemon.plist"
-sed "s|@PREFIX@|${APELIN_PREFIX}|g" Daemon/postinst.sh > "${stage:?}/DEBIAN/postinst"
-sed "s|@PREFIX@|${APELIN_PREFIX}|g" Daemon/prerm.sh > "${stage:?}/DEBIAN/prerm"
+chmod 0755 "${stage:?}${APELIN_PREFIX}/usr/bin/${daemon_bin:?}"
+
+sed -e "s|@PREFIX@|${APELIN_PREFIX}|g" \
+	-e "s|com.shortcutdock.cc.daemon|${daemon_label:?}|g" \
+	-e "s|shortcutdockd|${daemon_bin:?}|g" \
+	Daemon/com.shortcutdock.cc.daemon.plist \
+	> "${stage:?}${APELIN_PREFIX}/Library/LaunchDaemons/${daemon_label:?}.plist"
+chmod 0644 "${stage:?}${APELIN_PREFIX}/Library/LaunchDaemons/${daemon_label:?}.plist"
+
+sed -e "s|@PREFIX@|${APELIN_PREFIX}|g" -e "s|@LABEL@|${daemon_label:?}|g" \
+	Daemon/postinst.sh > "${stage:?}/DEBIAN/postinst"
+sed -e "s|@PREFIX@|${APELIN_PREFIX}|g" -e "s|@LABEL@|${daemon_label:?}|g" \
+	Daemon/prerm.sh > "${stage:?}/DEBIAN/prerm"
 chmod 0755 "${stage:?}/DEBIAN/postinst" "${stage:?}/DEBIAN/prerm"
 
-# The repository's control file, with the architecture the build targets.
-sed "s/^Architecture:.*/Architecture: ${APELIN_ARCHITECTURE:?}/" control \
-	> "${stage:?}/DEBIAN/control"
+# The repository's control file, retargeted at this package.
+sed -e "s/^Package:.*/Package: ${pkg_id:?}/" \
+	-e "s/^Name:.*/Name: ${pkg_name:?}/" \
+	-e "s/^Version:.*/Version: ${pkg_version:?}/" \
+	-e "s/^Architecture:.*/Architecture: ${APELIN_ARCHITECTURE:?}/" \
+	-e "s|^Description:.*|Description: Control Center module that runs the Shortcut you pick, one tap. roothide / rootless, CCSupport.${EXTRA_DESCRIPTION:-}|" \
+	control > "${stage:?}/DEBIAN/control"
 chmod 0644 "${stage:?}/DEBIAN/control"
 
 dpkg-deb --root-owner-group -Zxz --build "${stage:?}" "${APELIN_PACKAGE_DIR:?}/"
