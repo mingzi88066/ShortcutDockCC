@@ -937,13 +937,36 @@ static UIImage *SDShortcutIconForSelection(CGFloat size) {
         }
         SEL imageSelector = NSSelectorFromString(@"imageWithSize:scale:");
         if ([drawer respondsToSelector:imageSelector]) {
-            UIImage *image = ((id(*)(id, SEL, CGSize, CGFloat))objc_msgSend)(
+            id rendered = ((id(*)(id, SEL, CGSize, CGFloat))objc_msgSend)(
                 drawer, imageSelector, CGSizeMake(size, size), UIScreen.mainScreen.scale);
-            if (image != nil) {
-                return image;
+            if ([rendered isKindOfClass:UIImage.class]) {
+                return rendered;
+            }
+            // WFWorkflowIconDrawer answers with a WFImage, not a UIImage: take
+            // its CGImage (or its data) and build one.
+            CGImageRef cgImage = NULL;
+            CGFloat scale = UIScreen.mainScreen.scale;
+            if ([rendered respondsToSelector:@selector(CGImage)]) {
+                cgImage = ((CGImageRef(*)(id, SEL))objc_msgSend)(rendered, @selector(CGImage));
+            }
+            if ([rendered respondsToSelector:@selector(scale)]) {
+                CGFloat renderedScale = ((CGFloat(*)(id, SEL))objc_msgSend)(rendered, @selector(scale));
+                if (renderedScale > 0.0) {
+                    scale = renderedScale;
+                }
+            }
+            if (cgImage != NULL) {
+                return [UIImage imageWithCGImage:cgImage scale:scale orientation:UIImageOrientationUp];
+            }
+            if ([rendered respondsToSelector:@selector(data)]) {
+                NSData *data = ((id(*)(id, SEL))objc_msgSend)(rendered, @selector(data));
+                if ([data isKindOfClass:NSData.class] && data.length > 0) {
+                    return [UIImage imageWithData:data scale:scale];
+                }
             }
         }
     } @catch (__unused NSException *exception) {
+        SDLogErr("icon rendering failed: %{public}@", exception.reason);
     }
     return nil;
 }
@@ -1536,10 +1559,26 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 }
 
 - (void)refreshIcon {
-    UIImage *custom = SDShortcutIconForSelection(30.0);
-    if (custom != nil) {
-        _icon.image = [custom imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
-        _icon.tintColor = nil;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          [self refreshIcon];
+        });
+        return;
+    }
+    UIImageView *iconView = _icon;
+    if (iconView == nil) {
+        return;
+    }
+
+    UIImage *custom = nil;
+    @try {
+        custom = SDShortcutIconForSelection(30.0);
+    } @catch (__unused NSException *exception) {
+        custom = nil;
+    }
+    if ([custom isKindOfClass:UIImage.class]) {
+        iconView.image = custom;
+        iconView.tintColor = nil;
         SDLog("tile icon rendered for the selected shortcut");
         return;
     }
@@ -1547,8 +1586,8 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
         [UIImageSymbolConfiguration configurationWithPointSize:27.0
                                                         weight:UIImageSymbolWeightSemibold];
     UIImage *glyph = [UIImage systemImageNamed:@"bolt.fill" withConfiguration:configuration];
-    _icon.image = [glyph imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-    _icon.tintColor = UIColor.whiteColor;
+    iconView.image = [glyph imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    iconView.tintColor = UIColor.whiteColor;
 }
 
 - (void)viewDidLayoutSubviews {
