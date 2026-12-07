@@ -56,9 +56,18 @@ static os_log_t SDLogger(void) {
 #define SDLog(fmt, ...) os_log_with_type(SDLogger(), OS_LOG_TYPE_DEFAULT, fmt, ##__VA_ARGS__)
 #define SDLogErr(fmt, ...) os_log_with_type(SDLogger(), OS_LOG_TYPE_ERROR, fmt, ##__VA_ARGS__)
 
+static void SDWriteDebug(NSString *key, NSString *value);
+
 __attribute__((constructor)) static void SDLoadMarker(void) {
     SDLog("ApelinLoaded " APELIN_BUILD_ID);
     SDLog("bundle loaded in %{public}@", NSProcessInfo.processInfo.processName);
+
+    // Records which process loaded this bundle, readable from the domain long
+    // after the log line is gone.
+    NSString *host = [NSBundle mainBundle].bundleIdentifier
+                         ?: NSProcessInfo.processInfo.processName;
+    SDWriteDebug([NSString stringWithFormat:@"BundleLoaded_%@", host],
+                 [NSDate date].description);
 }
 
 #pragma mark - Preferences (weak: absent in SpringBoard without CCSupport)
@@ -932,6 +941,21 @@ static NSArray<NSString *> *SDKnownShortcutNames(void) {
     } @catch (__unused NSException *exception) {
     }
     SDLog("picker loaded with %lu rows", (unsigned long)installed.count);
+
+    NSInteger tableRows = -1;
+    @try {
+        UITableView *table = [self valueForKey:@"table"];
+        if ([table isKindOfClass:UITableView.class]) {
+            tableRows = [table numberOfRowsInSection:0];
+        }
+    } @catch (__unused NSException *exception) {
+    }
+    SDWriteDebug(@"PickerDebug",
+                 [NSString stringWithFormat:@"rows=%lu set=%d table=%ld detail=%@",
+                                            (unsigned long)installed.count,
+                                            (int)[self respondsToSelector:@selector(setSpecifiers:)],
+                                            (long)tableRows,
+                                            NSStringFromClass(self.class)]);
 }
 
 - (NSArray *)specifiers {
@@ -1146,6 +1170,8 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
         // framework installing _specifiers, which it does not do here.
         [choice setProperty:(id)[SDShortcutPickerController class] forKey:@"detail"];
         [rows addObject:choice];
+        SDWriteDebug(@"RootChoiceDetail",
+                     NSStringFromClass([choice propertyForKey:@"detail"]));
     }
 
     [rows addObject:[PSSpecifier emptyGroupSpecifier]];
@@ -1328,6 +1354,10 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 - (UIColor *)selectedColor;
 - (UIViewController *)contentViewController;
 - (void)setContentModuleContext:(id)context;
+- (void)refreshState;
+- (void)refreshStateAnimated:(BOOL)animated;
+- (void)activate;
+- (id)contentViewControllerForContext:(id)context;
 @end
 
 @interface ShortcutDockCC : CCUIToggleModule
@@ -1344,6 +1374,41 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 // The tile's own tap callback. This is the primary path; the control inside
 // the tile is the second one, so a change in Control Center internals cannot
 // make the module inert.
+// Any of these may be what Control Center's tap path reaches. Each one records
+// itself, so the domain says which callback a tap actually fires.
+static void SDCallSuperVoid(id self, SEL command) {
+    Class superClass = class_getSuperclass(object_getClass(self));
+    if (superClass == Nil || !class_respondsToSelector(superClass, command)) {
+        return;
+    }
+    struct objc_super superInfo = { self, superClass };
+    ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&superInfo, command);
+}
+
+- (void)refreshState {
+    SDWriteDebug(@"LastTap", @"refreshState");
+    SDCallSuperVoid(self, _cmd);
+}
+
+- (void)refreshStateAnimated:(BOOL)animated {
+    SDWriteDebug(@"LastTap", @"refreshStateAnimated:");
+    Class superClass = class_getSuperclass(object_getClass(self));
+    if (superClass != Nil && class_respondsToSelector(superClass, _cmd)) {
+        struct objc_super superInfo = { self, superClass };
+        ((void (*)(struct objc_super *, SEL, BOOL))objc_msgSendSuper)(&superInfo, _cmd, animated);
+    }
+}
+
+- (void)activate {
+    SDWriteDebug(@"LastTap", @"activate");
+    SDCallSuperVoid(self, _cmd);
+}
+
+- (id)contentViewControllerForContext:(id)context {
+    SDWriteDebug(@"LastTap", @"contentViewControllerForContext:");
+    return [self contentViewController];
+}
+
 - (void)setSelected:(BOOL)selected {
     SDLog("toggle tapped (selected=%d)", (int)selected);
     if (SDPreferenceBool(@"Haptics", YES)) {
