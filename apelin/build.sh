@@ -38,7 +38,9 @@ for arch in ${archs:?}; do
 		-c ShortcutDockCC.m -o "${obj:?}"
 	clang -arch "${arch}" -dynamiclib \
 		-o "${lib:?}" "${obj:?}" \
-		-framework Foundation -framework UIKit -lsqlite3 \
+		-F "${SDKROOT:?}/System/Library/PrivateFrameworks" \
+		-framework Foundation -framework UIKit -framework ControlCenterUIKit \
+		-framework Preferences -lsqlite3 \
 		-Wl,-undefined,dynamic_lookup
 	ldid -S "${lib:?}"
 	built="${built} ${lib:?}"

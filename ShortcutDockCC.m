@@ -1171,47 +1171,61 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 
 #pragma mark - Module
 
-// The module class is built at run time on top of ControlCenterUIKit's
-// CCUIToggleModule. A compiled subclass would leave a strong undefined
-// reference to that class in this binary, and the bundle then fails to load in
-// every process without ControlCenterUIKit — Settings, which is exactly where
-// CCSupport instantiates our settings page.
-
-@interface CCUIToggleModule : NSObject
+@interface CCUIContentModuleContext : NSObject
+- (void)openURL:(NSURL *)url completionHandler:(void (^)(BOOL success))handler;
 @end
 
-static SDTileButtonController *SDModuleTileController = nil;
+@interface CCUIToggleModule : NSObject
+- (BOOL)isSelected;
+- (void)setSelected:(BOOL)selected;
+- (void)refreshState;
+- (UIImage *)iconGlyph;
+- (UIColor *)selectedColor;
+- (UIViewController *)contentViewController;
+- (void)setContentModuleContext:(id)context;
+@end
 
-static BOOL SDModuleIsSelected(id self, SEL _cmd) {
+@interface ShortcutDockCC : CCUIToggleModule
+@end
+
+@implementation ShortcutDockCC {
+    SDTileButtonController *_tileController;
+}
+
+- (BOOL)isSelected {
     return NO;
 }
 
-static void SDModuleSetSelected(id self, SEL _cmd, BOOL selected) {
+// The tile's own tap callback. This is the primary path; the control inside
+// the tile is the second one, so a change in Control Center internals cannot
+// make the module inert.
+- (void)setSelected:(BOOL)selected {
     SDLog("toggle tapped (selected=%d)", (int)selected);
     if (SDPreferenceBool(@"Haptics", YES)) {
         UIImpactFeedbackGenerator *generator =
             [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [generator impactOccurred];
     }
-    SDOpenPanel(SDModuleContext);
+    SDTileRunSelected(SDModuleContext);
+    [self refreshState];
 }
 
-static id SDModuleContentViewController(id self, SEL _cmd) {
-    if (SDModuleTileController == nil) {
-        SDModuleTileController = [[SDTileButtonController alloc] init];
+- (UIViewController *)contentViewController {
+    if (_tileController == nil) {
+        _tileController = [[SDTileButtonController alloc] init];
         SDLog("tile controller created");
     }
-    return SDModuleTileController;
+    return _tileController;
 }
 
-static void SDModuleSetContext(id self, SEL _cmd, id context) {
+- (void)setContentModuleContext:(id)context {
     SDModuleContext = context;
     SDLog("module context: %{public}@", NSStringFromClass([context class]));
 }
 
-static UIImage *SDModuleIconGlyph(id self, SEL _cmd) {
+- (UIImage *)iconGlyph {
     UIImage *glyph = [UIImage imageNamed:@"Icon"
-                                inBundle:[NSBundle bundleForClass:[SDTileButtonController class]]
+                                inBundle:[NSBundle bundleForClass:self.class]
            compatibleWithTraitCollection:nil];
     if (glyph == nil) {
         glyph = [UIImage systemImageNamed:@"bolt.fill"];
@@ -1219,30 +1233,8 @@ static UIImage *SDModuleIconGlyph(id self, SEL _cmd) {
     return [glyph imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
-static UIColor *SDModuleSelectedColor(id self, SEL _cmd) {
+- (UIColor *)selectedColor {
     return [UIColor colorWithRed:1.0 green:0.45 blue:0.35 alpha:1.0];
 }
 
-__attribute__((constructor)) static void SDRegisterModuleClass(void) {
-    if (objc_getClass("ShortcutDockCC") != Nil) {
-        return;
-    }
-    Class base = NSClassFromString(@"CCUIToggleModule");
-    if (base == Nil) {
-        SDLogErr("CCUIToggleModule unavailable; module class not created");
-        return;
-    }
-    Class cls = objc_allocateClassPair(base, "ShortcutDockCC", 0);
-    if (cls == Nil) {
-        SDLogErr("objc_allocateClassPair failed");
-        return;
-    }
-    class_addMethod(cls, @selector(isSelected), (IMP)SDModuleIsSelected, "B@:");
-    class_addMethod(cls, @selector(setSelected:), (IMP)SDModuleSetSelected, "v@:B");
-    class_addMethod(cls, @selector(contentViewController), (IMP)SDModuleContentViewController, "@@:");
-    class_addMethod(cls, @selector(setContentModuleContext:), (IMP)SDModuleSetContext, "v@:@");
-    class_addMethod(cls, @selector(iconGlyph), (IMP)SDModuleIconGlyph, "@@:");
-    class_addMethod(cls, @selector(selectedColor), (IMP)SDModuleSelectedColor, "@@:");
-    objc_registerClassPair(cls);
-    SDLog("module class registered");
-}
+@end
