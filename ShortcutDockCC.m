@@ -1265,8 +1265,12 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
                                     edit:Nil];
             [row setProperty:@"SelectedShortcut" forKey:@"key"];
             [row setProperty:name forKey:@"value"];
+            [row setProperty:name forKey:@"id"];
+            [row setProperty:self forKey:@"target"];
             [row setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
             [row setProperty:@YES forKey:@"enabled"];
+            [row setProperty:nil forKey:@"detail"];
+            SDSetButtonAction(row, @selector(shortcutRowTapped:));
             [rows addObject:row];
         }
         SDWriteDebug(@"RootChoiceDetail",
@@ -1341,7 +1345,33 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 
 // Never push a child pane: every row acts in place.
 - (id)controllerForSpecifier:(PSSpecifier *)specifier {
+    SDWriteDebug(@"PushAttempt",
+                 [NSString stringWithFormat:@"%@", [specifier propertyForKey:@"id"] ?: @"?"]);
     return nil;
+}
+
+// A PSButtonCell's action: it runs this and never pushes.
+- (void)shortcutRowTapped:(PSSpecifier *)sender {
+    NSString *name = [sender propertyForKey:@"value"];
+    if (![name isKindOfClass:NSString.class] || name.length == 0) {
+        return;
+    }
+    CFPreferencesSetAppValue(CFSTR("SelectedShortcut"), (__bridge CFPropertyListRef)name,
+                             CFSTR(SD_PACKAGE_ID));
+    CFPreferencesAppSynchronize(CFSTR(SD_PACKAGE_ID));
+    notify_post(SD_CHANGED_NOTIFICATION);
+    SDWriteDebug(@"SelectedBy", name);
+    SDLog("shortcut selected: %{public}@", name);
+
+    _rows = nil;
+    [self reloadSpecifiers];
+    @try {
+        UITableView *table = [self valueForKey:@"table"];
+        if ([table isKindOfClass:UITableView.class]) {
+            [table reloadData];
+        }
+    } @catch (__unused NSException *exception) {
+    }
 }
 
 - (void)tableView:(UITableView *)tableView
