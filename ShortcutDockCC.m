@@ -6,6 +6,7 @@
 #import <sqlite3.h>
 #import <os/log.h>
 #import <notify.h>
+#import <dlfcn.h>
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Shortcut Dock CC 1.1.0
@@ -822,6 +823,54 @@ static void SDWriteDebug(NSString *key, NSString *value) {
     CFPreferencesAppSynchronize(CFSTR(SD_PACKAGE_ID));
 }
 
+// Runs the shortcut inside SpringBoard, with no jump into the Shortcuts app:
+// WorkflowKit's springboard runner client takes the workflow's UUID.
+static id SDRunnerClient = nil;
+
+static NSString *SDShortcutUUID(NSString *name) {
+    id dictionary = SDPreference(@"KnownShortcutIDs");
+    if (![dictionary isKindOfClass:NSDictionary.class] || name.length == 0) {
+        return nil;
+    }
+    id identifier = dictionary[name];
+    return [identifier isKindOfClass:NSString.class] ? identifier : nil;
+}
+
+static BOOL SDRunThroughWorkflowKit(NSString *name, NSString *identifier) {
+    if (identifier.length == 0) {
+        return NO;
+    }
+    static void *workflowKit = NULL;
+    if (workflowKit == NULL) {
+        workflowKit = dlopen("/System/Library/PrivateFrameworks/WorkflowKit.framework/WorkflowKit",
+                             RTLD_LAZY);
+        SDLog("WorkflowKit handle=%p", workflowKit);
+    }
+    Class clientClass = NSClassFromString(@"WFSpringBoardWorkflowRunnerClient");
+    if (clientClass == Nil) {
+        SDWriteDebug(@"LastRunError", @"no WFSpringBoardWorkflowRunnerClient");
+        return NO;
+    }
+    id client = ((id(*)(id, SEL))objc_msgSend)(clientClass, @selector(alloc));
+    client = ((id(*)(id, SEL, id))objc_msgSend)(client,
+                                                @selector(initWithWorkflowIdentifier:),
+                                                identifier);
+    if (client == nil) {
+        SDWriteDebug(@"LastRunError", @"client init returned nil");
+        return NO;
+    }
+    SEL start = @selector(start);
+    if (![client respondsToSelector:start]) {
+        SDWriteDebug(@"LastRunError", @"client has no -start");
+        return NO;
+    }
+    SDRunnerClient = client;
+    ((void (*)(id, SEL))objc_msgSend)(client, start);
+    SDWriteDebug(@"LastRun", [NSString stringWithFormat:@"wf %@ (%@)", identifier, name]);
+    SDLog("running via WorkflowKit: %{public}@", name);
+    return YES;
+}
+
 static void SDRunShortcut(NSString *name, id context) {
     if (name.length == 0) {
         NSArray<NSString *> *known = SDKnownShortcutNames();
@@ -833,6 +882,12 @@ static void SDRunShortcut(NSString *name, id context) {
                                             name ?: @"(nil)"]);
     if (name.length == 0) {
         SDWriteDebug(@"LastOpenError", @"no shortcut name");
+        return;
+    }
+
+    // Preferred: run it in place through WorkflowKit. The URL path stays as the
+    // fallback for a shortcut without a cached UUID.
+    if (SDRunThroughWorkflowKit(name, SDShortcutUUID(name))) {
         return;
     }
     NSURLComponents *components =

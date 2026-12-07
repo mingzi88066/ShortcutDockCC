@@ -88,16 +88,44 @@ static NSArray<NSString *> *SDReadDatabase(void) {
         }
 
         NSMutableOrderedSet<NSString *> *names = [NSMutableOrderedSet orderedSet];
+        NSMutableDictionary<NSString *, NSString *> *ids = [NSMutableDictionary dictionary];
         for (NSString *table in ranked) {
             NSArray<NSString *> *columns = SDColumnNames(db, table);
             if (![columns containsObject:@"ZNAME"]) {
                 continue;
             }
             BOOL tombstone = [columns containsObject:@"ZTOMBSTONED"];
+            NSString *filter = tombstone ? @" AND (ZTOMBSTONED IS NULL OR ZTOMBSTONED = 0)" : @"";
+            if ([columns containsObject:@"ZWORKFLOWID"]) {
+                NSString *pairSQL = [NSString
+                    stringWithFormat:@"SELECT ZNAME, ZWORKFLOWID FROM '%@' WHERE ZNAME IS NOT NULL "
+                                     @"AND LENGTH(ZNAME) > 0%@",
+                                     table, filter];
+                sqlite3_stmt *statement = NULL;
+                if (sqlite3_prepare_v2(db, pairSQL.UTF8String, -1, &statement, NULL) == SQLITE_OK) {
+                    while (sqlite3_step(statement) == SQLITE_ROW) {
+                        const unsigned char *text = sqlite3_column_text(statement, 0);
+                        const unsigned char *identifier = sqlite3_column_text(statement, 1);
+                        if (text == NULL || identifier == NULL) {
+                            continue;
+                        }
+                        NSString *name = [[NSString stringWithUTF8String:(const char *)text]
+                            stringByTrimmingCharactersInSet:
+                                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                        NSString *uuid = [NSString stringWithUTF8String:(const char *)identifier];
+                        if (name.length > 0 && uuid.length > 0) {
+                            [names addObject:name];
+                            ids[name] = uuid;
+                        }
+                    }
+                    sqlite3_finalize(statement);
+                }
+                continue;
+            }
             NSString *sql = [NSString
                 stringWithFormat:@"SELECT DISTINCT ZNAME FROM '%@' WHERE ZNAME IS NOT NULL "
                                  @"AND LENGTH(ZNAME) > 0%@",
-                                 table, tombstone ? @" AND (ZTOMBSTONED IS NULL OR ZTOMBSTONED = 0)" : @""];
+                                 table, filter];
             for (NSString *raw in SDQuery(db, sql)) {
                 NSString *name = [raw stringByTrimmingCharactersInSet:
                                           NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -107,6 +135,12 @@ static NSArray<NSString *> *SDReadDatabase(void) {
             }
         }
         sqlite3_close(db);
+        if (ids.count > 0) {
+            CFPreferencesSetAppValue(CFSTR("KnownShortcutIDs"),
+                                     (__bridge CFPropertyListRef)ids, CFSTR(SD_DOMAIN));
+            CFPreferencesAppSynchronize(CFSTR(SD_DOMAIN));
+            DLog("cached %lu name->uuid pairs", (unsigned long)ids.count);
+        }
 
         DLog("db %{public}@ tables=%lu names=%lu", path, (unsigned long)tables.count,
              (unsigned long)names.count);
