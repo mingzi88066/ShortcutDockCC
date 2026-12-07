@@ -54,6 +54,7 @@ fi
 chmod 0755 "${bundle:?}/ShortcutDockCC"
 
 cp ShortcutDockCC/Resources/Info.plist "${bundle:?}/Info.plist"
+cp ShortcutDockCC/Resources/Root.plist "${bundle:?}/Root.plist"
 for file in ShortcutDockCC/Resources/*.png; do
 	[ -f "${file:?}" ] || continue
 	cp "${file:?}" "${bundle:?}/"

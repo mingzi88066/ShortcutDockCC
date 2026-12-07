@@ -68,6 +68,7 @@ __attribute__((constructor)) static void SDLoadMarker(void) {
 __attribute__((weak_import))
 @interface PSListController : UIViewController
 - (NSArray *)specifiers;
+- (NSMutableArray *)loadSpecifiersFromPlistName:(NSString *)name target:(id)target;
 - (void)reloadSpecifiers;
 - (id)readPreferenceValue:(PSSpecifier *)specifier;
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier;
@@ -904,7 +905,42 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"快捷指令面板";
+    [self reloadSpecifiers];
     SDLog("settings page loaded");
+}
+
+// Records what the framework actually holds, so a blank page can be told
+// apart from an empty _specifiers array without a live log.
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+
+    NSUInteger specifierCount = 0;
+    @try {
+        NSArray *loaded = [self valueForKey:@"_specifiers"];
+        specifierCount = loaded.count;
+    } @catch (__unused NSException *exception) {
+    }
+
+    NSInteger tableRows = -1;
+    @try {
+        UITableView *table = [self valueForKey:@"table"];
+        if ([table isKindOfClass:UITableView.class]) {
+            tableRows = [table numberOfRowsInSection:0];
+        }
+    } @catch (__unused NSException *exception) {
+    }
+
+    id knownValue = SDPreference(@"KnownShortcuts");
+    NSUInteger known = [knownValue isKindOfClass:NSArray.class]
+                           ? [(NSArray *)knownValue count]
+                           : 0;
+    NSString *debug = [NSString stringWithFormat:@"rows=%lu table=%ld known=%lu",
+                                                 (unsigned long)specifierCount,
+                                                 (long)tableRows, (unsigned long)known];
+    SDLog("settings view appeared: %{public}@", debug);
+    CFPreferencesSetAppValue(CFSTR("SettingsDebug"), (__bridge CFPropertyListRef)debug,
+                             CFSTR(SD_PACKAGE_ID));
+    CFPreferencesAppSynchronize(CFSTR(SD_PACKAGE_ID));
 }
 
 - (NSArray *)specifiers {
@@ -920,39 +956,12 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     SEL getter = @selector(readPreferenceValue:);
     SEL setter = @selector(setPreferenceValue:specifier:);
 
-    PSSpecifier *intro =
-        [PSSpecifier groupSpecifierWithName:@"怎么用"];
-    [intro setProperty:@"点控制中心里的「快捷指令面板」磁贴，面板会盖在控制中心上面，列出下面这份名单。点任意一个就跑它。"
-                 forKey:@"footerText"];
-    [rows addObject:intro];
-
-    PSSpecifier *showNames = [PSSpecifier preferenceSpecifierNamed:@"显示快捷指令名称"
-                                                            target:self
-                                                               set:setter
-                                                               get:getter
-                                                            detail:Nil
-                                                              cell:SDPSCellSwitch
-                                                              edit:Nil];
-    [showNames setProperty:@"ShowNames" forKey:@"key"];
-    [showNames setProperty:@"ShowNames" forKey:@"id"];
-    [showNames setProperty:@YES forKey:@"default"];
-    [showNames setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
-    [showNames setProperty:SD_CHANGED_NOTIFICATION_NS forKey:@"PostNotification"];
-    [rows addObject:showNames];
-
-    PSSpecifier *haptics = [PSSpecifier preferenceSpecifierNamed:@"点按震动反馈"
-                                                          target:self
-                                                             set:setter
-                                                             get:getter
-                                                          detail:Nil
-                                                            cell:SDPSCellSwitch
-                                                            edit:Nil];
-    [haptics setProperty:@"Haptics" forKey:@"key"];
-    [haptics setProperty:@"Haptics" forKey:@"id"];
-    [haptics setProperty:@YES forKey:@"default"];
-    [haptics setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
-    [haptics setProperty:SD_CHANGED_NOTIFICATION_NS forKey:@"PostNotification"];
-    [rows addObject:haptics];
+    NSArray *plistRows = [self loadSpecifiersFromPlistName:@"Root" target:self];
+    if (plistRows.count > 0) {
+        [rows addObjectsFromArray:plistRows];
+    } else {
+        SDLogErr("Root.plist produced no rows");
+    }
 
     // The names come from the preferences domain: the provider bundle, which
     // runs inside SpringBoard, is the only part of this package that can read
