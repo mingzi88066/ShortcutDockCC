@@ -10,11 +10,14 @@
 
 最初的做法是用 `presentViewController:` 弹面板。控制中心本身就是一张 cover sheet，从非第一方 bundle 往它上面 present，在 iOS 16/17 上经常**静默失败**：不报错、不崩溃，就是没反应。
 
-现在不 present：
+1.0.1 起又发现第二个坑：面板放在 `windowLevel = 100000` 的自建 window 里，而控制中心自己的 window 层远高于这个值 —— 面板其实弹出来了，只是被控制中心盖住，看起来就是「点了没反应」。
 
-1. **面板放进自建 `UIWindow`**，`windowLevel = 100000`。它不受控制中心的 present 链、也不受控制中心收起的影响，物理上盖在所有东西上面。
-2. **磁贴有两条点击路径**：`CCUIToggleModule -setSelected:` 回调，以及磁贴内容里一个真实的 `UIButton`。任一条通就能开面板，CCSupport 内部实现变了也不会再变哑巴。
-3. 磁贴外观改成一个半透明底板 + 白色闪电 + 「快捷指令」小字，**能一眼确认新版装上了**（旧版只有一个光秃秃的图标）。
+现在（1.1.0）：
+
+1. **面板按当前最上层 window 的层号 + 100 开窗**。控制中心打开时最上层的 window 属于控制中心，面板就在它上面；控制中心收起时就在主屏上。不会被任何 window 盖住。
+2. **磁贴有两条点击路径**：`CCUIToggleModule -setSelected:` 回调，以及磁贴内容里一个真实的 `UIButton`。任一条通就能开面板。
+3. 共享的数据库读不到时不再「空面板」：设置页里有**手动名单**，一行一个快捷指令名字，面板会把它和数据库读到的名字合并去重。
+
 
 ## 安装
 
@@ -27,16 +30,21 @@
 
 设置 → 控制中心 → 「快捷指令面板」右侧 `>`：
 
-- 当前读到多少个快捷指令
-- **预览面板效果**：不用去控制中心就能验证列表和界面
+- **显示快捷指令名称**：面板里气泡下面要不要显示名字
+- **点按震动反馈**
+- **快捷指令名字**：手动名单，一行一个（逗号也行）。名字要和「快捷指令」App 里显示的一致
+- **预览面板**：不离开设置就能看面板长什么样
 - 重新读取 / 打开「快捷指令」App
+
+偏好存在 `com.shortcutdock.cc` 这个域里，插件用 `CFPreferences` 读同一份，不需要重启。
 
 ## 原理
 
-- **列表**：只读打开 `/var/mobile/Library/Shortcuts/Shortcuts.sqlite`，先找 `*SHORTCUT*` 表、再退到 `*WORKFLOW*` 表，只认有 `ZNAME` 列的表；有 `ZTOMBSTONE` 列时过滤已删除项。路径不存在时再扫 AppGroup 容器。
+- **列表**：只读打开 `/var/mobile/Library/Shortcuts/Shortcuts.sqlite`，先找 `*SHORTCUT*` 表、再退到 `*WORKFLOW*` 表，只认有 `ZNAME` 列的表；有 `ZTOMBSTONE` 列时过滤已删除项。路径不存在时再扫 AppGroup 容器。**设置进程是沙盒里的，通常读不到这个库**，所以设置页的手动名单是主要来源，两者按名字合并去重。
 - **运行**：`shortcuts://run-shortcut?name=<名字>`，优先 `CCUIContentModuleContext -openURL:completionHandler:`（顺带收起控制中心），失败退到 `UIApplication`，再退到 `LSApplicationWorkspace`。
-- **面板**：自建 `UIWindow`（level 100000）承载面板，关闭时把 window 隐藏并释放。
-- **设置页**：`PSListController` 只在 Preferences 进程存在，所以用 `objc_allocateClassPair` 运行时建类。链接 Preferences 会让 bundle 在 SpringBoard 里整体加载失败。
+- **面板**：自建 `UIWindow`，层号取当前拥有最上层 window 的那个 scene 的最高层 + 100，关闭时把 window 隐藏并释放。
+- **设置页**：`SDRootListController` 是**编译进 bundle 的真实 `PSListController` 子类**（`Info.plist` 的 `CCSPreferencesRootListController` 指着它），CCSupport 在设置进程里 `[bundle load]` 之后按名字就能拿到。`PSListController`/`PSSpecifier` 的声明是**弱引用**（`weak_import`）：控制中心进程里就算没有 Preferences 框架，bundle 照样能加载。
+
 
 ## 排错
 
@@ -56,6 +64,8 @@ oslog | grep ShortcutDockCC
 ## 构建
 
 推送到 `main` 会自动跑 GitHub Actions（`.github/workflows/build.yml`）。CI 不依赖 Theos：直接用 `clang` 编译两个架构、`ld64.lld` 链接、`ldid` 签名、`scripts/make_fat.py` 合 fat、`dpkg-deb` 打包。产物进 Actions artifact，同时覆盖上传到 Release `v1.0.0`。
+
+在设备上（Apelin）构建：`apelin/build.sh` 是 external 构建脚本，`apelin-project.json` 指向它。`apelin_project_build` 会用设备上的 toolchain 编 `arm64e`（roothide）或 `arm64 + arm64e`（rootless）、`ldid -S` 签名、装到 `Library/ControlCenter/Bundles/ShortcutDockCC.bundle`，只往 `$APELIN_PACKAGE_DIR` 写一个 `.deb`。细节见 `AGENTS.md`。
 
 本地同样流程：
 

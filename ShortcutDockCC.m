@@ -4,41 +4,109 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <sqlite3.h>
+#import <os/log.h>
+#import <notify.h>
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Shortcut Dock CC 1.0.0
+// Shortcut Dock CC 1.1.0
 //
-// Why this version exists
-// ----------------------
-// The first version called -presentViewController: on SpringBoard's root from
-// inside Control Center. On iOS 16/17 that silently does nothing in many
-// builds: Control Center is itself a presented cover sheet, and presenting over
-// a cover sheet from a bundle that is not a first-party module is refused.
-// No error, no crash — the tap just dies.
+// A CCSupport Control Center module (a CCUIToggleModule subclass built into
+// this bundle). Tapping the tile opens a panel over Control Center that lists
+// the user's shortcuts; tapping one runs it with shortcuts://run-shortcut.
 //
-// This version stops asking. The panel is raised in its own high-level window,
-// so nothing in Control Center can refuse it, hide it, or dismiss it.
-// If the process has no window scene at all, it falls back to a plain
-// addSubview on the controller that owns the tile.
-//
-// The tile is also clickable through two independent paths:
-//   • the CCUIToggleModule tap callback (-setSelected:), and
-//   • a real UIButton inside our own content view controller.
-// Either one opens the panel, so a change in CCSupport internals cannot make
-// the module inert again.
+// What changed in 1.1.0, and why
+// ------------------------------
+// 1. The settings page is a real, compiled PSListController subclass now
+//    (SDRootListController). 1.0.0 built the class at run time inside +load,
+//    which left CCSupport with nothing to instantiate in Settings, so the
+//    module's row never opened. The class is declared weak-imported so the
+//    bundle still loads in a process where Preferences is absent; in Settings
+//    Preferences is always loaded (CCSupport itself links it).
+// 2. The panel is no longer a window at level 100000. Control Center's own
+//    windows sit far above that, so the panel opened *under* Control Center
+//    and looked like nothing happened. The panel is now hosted in the window
+//    scene that currently holds the topmost window (Control Center's while it
+//    is open), at a level just above that window, so it is always visible.
+// 3. The shortcut list no longer depends on reaching the Shortcuts database
+//    from a sandboxed process: names the user enters in the settings page are
+//    merged with whatever the database scan manages to read.
 // ─────────────────────────────────────────────────────────────────────────────
 
-#define SDLog(fmt, ...) NSLog(@"[ShortcutDockCC] " fmt, ##__VA_ARGS__)
+#ifndef APELIN_BUILD_ID
+#define APELIN_BUILD_ID "dev"
+#endif
 
-static CGFloat const kSDExpandedHeight = 360.0;
-static CGFloat const kSDExpandedMinWidth = 200.0;
+#define SD_PACKAGE_ID "com.shortcutdock.cc"
+#define SD_PACKAGE_ID_NS @"com.shortcutdock.cc"
+#define SD_CHANGED_NOTIFICATION "com.shortcutdock.cc/changed"
+#define SD_CHANGED_NOTIFICATION_NS @"com.shortcutdock.cc/changed"
 
-@class SDTileController;
+#pragma mark - Logging
 
-static void SDPresentShortcutPanel(UIViewController *from, id context);
-static void SDRunShortcut(NSString *name, id context);
+static os_log_t SDLogger(void) {
+    static os_log_t logger = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        logger = os_log_create(SD_PACKAGE_ID, "ShortcutDockCC");
+    });
+    return logger;
+}
 
-static __weak id SDModuleContext = nil;
+#define SDLog(fmt, ...) os_log_with_type(SDLogger(), OS_LOG_TYPE_DEFAULT, fmt, ##__VA_ARGS__)
+#define SDLogErr(fmt, ...) os_log_with_type(SDLogger(), OS_LOG_TYPE_ERROR, fmt, ##__VA_ARGS__)
+
+__attribute__((constructor)) static void SDLoadMarker(void) {
+    SDLog("ApelinLoaded " APELIN_BUILD_ID);
+    SDLog("bundle loaded in %{public}@", NSProcessInfo.processInfo.processName);
+}
+
+#pragma mark - Preferences (weak: absent in SpringBoard without CCSupport)
+
+@class PSSpecifier;
+
+__attribute__((weak_import))
+@interface PSListController : UIViewController
+- (NSArray *)specifiers;
+- (void)reloadSpecifiers;
+- (id)readPreferenceValue:(PSSpecifier *)specifier;
+- (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier;
+@end
+
+__attribute__((weak_import))
+@interface PSSpecifier : NSObject
++ (instancetype)preferenceSpecifierNamed:(NSString *)name
+                                  target:(id)target
+                                     set:(SEL)set
+                                     get:(SEL)get
+                                  detail:(Class)detail
+                                    cell:(long)cell
+                                    edit:(Class)edit;
++ (instancetype)groupSpecifierWithName:(NSString *)name;
++ (instancetype)emptyGroupSpecifier;
+- (void)setProperty:(id)property forKey:(NSString *)key;
+- (id)propertyForKey:(NSString *)key;
+@end
+
+enum {
+    SDPSCellGroup = 0,
+    SDPSCellSwitch = 6,
+    SDPSCellEditText = 8,
+    SDPSCellButton = 13,
+};
+
+static id SDPreference(NSString *key) {
+    if (key.length == 0) {
+        return nil;
+    }
+    CFPropertyListRef value =
+        CFPreferencesCopyAppValue((__bridge CFStringRef)key, CFSTR(SD_PACKAGE_ID));
+    return value ? (__bridge_transfer id)value : nil;
+}
+
+static BOOL SDPreferenceBool(NSString *key, BOOL fallback) {
+    id value = SDPreference(key);
+    return value != nil ? [value boolValue] : fallback;
+}
 
 #pragma mark - Shortcut store
 
@@ -52,17 +120,14 @@ static NSArray<NSString *> *SDDatabaseCandidates(void) {
     ]];
 
     NSFileManager *fileManager = NSFileManager.defaultManager;
-    if (![fileManager fileExistsAtPath:candidates.firstObject]) {
-        NSString *groupRoot = @"/var/mobile/Containers/Shared/AppGroup";
-        NSArray<NSString *> *groups =
-            [fileManager contentsOfDirectoryAtPath:groupRoot error:NULL];
-        for (NSString *group in groups) {
-            NSString *path = [[groupRoot stringByAppendingPathComponent:group]
-                stringByAppendingPathComponent:
-                    @"Library/Shortcuts/Shortcuts.sqlite"];
-            if ([fileManager fileExistsAtPath:path]) {
-                [candidates addObject:path];
-            }
+    NSString *groupRoot = @"/var/mobile/Containers/Shared/AppGroup";
+    NSArray<NSString *> *groups =
+        [fileManager contentsOfDirectoryAtPath:groupRoot error:NULL];
+    for (NSString *group in groups) {
+        NSString *path = [[groupRoot stringByAppendingPathComponent:group]
+            stringByAppendingPathComponent:@"Library/Shortcuts/Shortcuts.sqlite"];
+        if ([fileManager fileExistsAtPath:path]) {
+            [candidates addObject:path];
         }
     }
     return candidates;
@@ -71,8 +136,7 @@ static NSArray<NSString *> *SDDatabaseCandidates(void) {
 static NSArray<NSString *> *SDStringsFromQuery(sqlite3 *db, NSString *sql) {
     NSMutableArray<NSString *> *rows = [NSMutableArray array];
     sqlite3_stmt *statement = NULL;
-    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &statement, NULL) !=
-        SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &statement, NULL) != SQLITE_OK) {
         return rows;
     }
     while (sqlite3_step(statement) == SQLITE_ROW) {
@@ -89,8 +153,7 @@ static NSArray<NSString *> *SDColumnsOfTable(sqlite3 *db, NSString *table) {
     NSString *sql = [NSString stringWithFormat:@"PRAGMA table_info('%@')", table];
     NSMutableArray<NSString *> *columns = [NSMutableArray array];
     sqlite3_stmt *statement = NULL;
-    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &statement, NULL) !=
-        SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &statement, NULL) != SQLITE_OK) {
         return columns;
     }
     while (sqlite3_step(statement) == SQLITE_ROW) {
@@ -111,14 +174,6 @@ static sqlite3 *SDOpenDatabase(NSString *path) {
     }
     if (db != NULL) {
         sqlite3_close(db);
-        db = NULL;
-    }
-    if (sqlite3_open_v2(path.fileSystemRepresentation, &db,
-                        SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK) {
-        return db;
-    }
-    if (db != NULL) {
-        sqlite3_close(db);
     }
     return NULL;
 }
@@ -126,7 +181,7 @@ static sqlite3 *SDOpenDatabase(NSString *path) {
 static NSArray<NSString *> *SDReadNamesFromDatabase(NSString *path) {
     sqlite3 *db = SDOpenDatabase(path);
     if (db == NULL) {
-        SDLog(@"cannot open %@", path);
+        SDLog("cannot open %{public}@", path);
         return @[];
     }
 
@@ -171,11 +226,10 @@ static NSArray<NSString *> *SDReadNamesFromDatabase(NSString *path) {
     }
 
     sqlite3_close(db);
-    return [names.array
-        sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+    return names.array;
 }
 
-static NSArray<NSString *> *SDShortcutNames(BOOL forceReload) {
+static NSArray<NSString *> *SDDatabaseShortcutNames(BOOL forceReload) {
     static NSArray<NSString *> *cache = nil;
     static NSDate *stamp = nil;
 
@@ -184,21 +238,50 @@ static NSArray<NSString *> *SDShortcutNames(BOOL forceReload) {
         return cache;
     }
 
-    NSArray<NSString *> *result = @[];
+    NSMutableArray<NSString *> *result = [NSMutableArray array];
     for (NSString *path in SDDatabaseCandidates()) {
         if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
             continue;
         }
         NSArray<NSString *> *names = SDReadNamesFromDatabase(path);
         if (names.count > 0) {
-            SDLog(@"%lu shortcuts from %@", (unsigned long)names.count, path);
-            result = names;
+            SDLog("%lu shortcuts from %{public}@", (unsigned long)names.count, path);
+            [result addObjectsFromArray:names];
             break;
         }
     }
-    cache = result;
+    cache = result.copy;
     stamp = [NSDate date];
-    return result;
+    return cache;
+}
+
+// Names typed into the settings page: one per line (a comma also separates).
+static NSArray<NSString *> *SDManualShortcutNames(void) {
+    id raw = SDPreference(@"ExtraShortcuts");
+    if (![raw isKindOfClass:NSString.class]) {
+        return @[];
+    }
+    NSString *text = (NSString *)raw;
+    NSCharacterSet *separators =
+        [NSCharacterSet characterSetWithCharactersInString:@",，;；\n\r\t"];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSString *piece in [text componentsSeparatedByCharactersInSet:separators]) {
+        NSString *name = [piece
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (name.length > 0) {
+            [names addObject:name];
+        }
+    }
+    return names;
+}
+
+// Database names first, then the manual ones, deduplicated by name.
+static NSArray<NSString *> *SDShortcutNames(BOOL forceReload) {
+    NSMutableOrderedSet<NSString *> *names = [NSMutableOrderedSet orderedSet];
+    [names addObjectsFromArray:SDDatabaseShortcutNames(forceReload)];
+    [names addObjectsFromArray:SDManualShortcutNames()];
+    return [names.array sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
 }
 
 #pragma mark - Palette
@@ -224,13 +307,21 @@ static UIColor *SDDarker(UIColor *color, CGFloat delta) {
                            alpha:alpha];
 }
 
+#pragma mark - Running a shortcut
+
+static void SDRunShortcut(NSString *name, id context);
+
+// Set by -setContentModuleContext: when Control Center hands the module its
+// context, and what the module uses to launch the shortcut.
+static id SDModuleContext = nil;
+
 #pragma mark - Grid cell
 
 static CGFloat const kSDCellHeight = 100.0;
 static CGFloat const kSDBubble = 56.0;
 
 @interface SDTileCell : UICollectionViewCell
-- (void)bindName:(NSString *)name;
+- (void)bindName:(NSString *)name showCaptions:(BOOL)showCaptions;
 @end
 
 @implementation SDTileCell {
@@ -288,7 +379,8 @@ static CGFloat const kSDBubble = 56.0;
     self.contentView.transform = CGAffineTransformIdentity;
 }
 
-- (void)bindName:(NSString *)name {
+- (void)bindName:(NSString *)name showCaptions:(BOOL)showCaptions {
+    _caption.hidden = !showCaptions;
     _caption.text = name;
     _initial.text = name.length > 0 ? [[name substringToIndex:1] uppercaseString] : @"•";
     UIColor *base = SDHueForName(name);
@@ -313,24 +405,22 @@ static CGFloat const kSDBubble = 56.0;
 
 @end
 
-#pragma mark - Panel content controller
+#pragma mark - Panel controller
 
-@interface SDTileController
+@interface SDPanelController
     : UIViewController <UICollectionViewDataSource, UICollectionViewDelegate>
-@property (nonatomic, copy) void (^onRun)(NSString *name);
-- (void)applyExpanded:(BOOL)expanded;
+@property (nonatomic, copy) void (^onPick)(NSString *name);
+@property (nonatomic, copy) void (^onClose)(void);
 - (void)reloadNow;
 @end
 
-@implementation SDTileController {
-    BOOL _expanded;
-
-    UIImageView *_glyphView;
-
+@implementation SDPanelController {
+    UIView *_dim;
     UIView *_panel;
     UIVisualEffectView *_blur;
     UILabel *_titleLabel;
     UIButton *_reloadButton;
+    UIButton *_closeButton;
     UICollectionView *_grid;
     UICollectionViewFlowLayout *_layout;
     UIView *_emptyBox;
@@ -339,6 +429,7 @@ static CGFloat const kSDBubble = 56.0;
 
     NSArray<NSString *> *_names;
     BOOL _loading;
+    BOOL _showCaptions;
 }
 
 - (instancetype)init {
@@ -349,29 +440,24 @@ static CGFloat const kSDBubble = 56.0;
     return self;
 }
 
-#pragma mark Build
-
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.clearColor;
+    _showCaptions = SDPreferenceBool(@"ShowNames", YES);
 
-    UIImage *glyph = [UIImage imageNamed:@"Icon"
-                                inBundle:[NSBundle bundleForClass:[self class]]
-           compatibleWithTraitCollection:nil];
-    if (glyph == nil) {
-        glyph = [UIImage systemImageNamed:@"bolt.fill"];
-    }
-    _glyphView = [[UIImageView alloc]
-        initWithImage:[glyph imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
-    _glyphView.contentMode = UIViewContentModeScaleAspectFit;
-    _glyphView.tintColor = UIColor.labelColor;
-    [self.view addSubview:_glyphView];
+    _dim = [[UIView alloc] initWithFrame:CGRectZero];
+    _dim.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
+    _dim.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    UITapGestureRecognizer *tap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(closeTapped)];
+    [_dim addGestureRecognizer:tap];
+    [self.view addSubview:_dim];
 
     _panel = [[UIView alloc] initWithFrame:CGRectZero];
     _panel.clipsToBounds = YES;
     _panel.layer.cornerRadius = 22.0;
     _panel.layer.cornerCurve = kCACornerCurveContinuous;
-    _panel.hidden = YES;
     [self.view addSubview:_panel];
 
     _blur = [[UIVisualEffectView alloc]
@@ -395,6 +481,15 @@ static CGFloat const kSDBubble = 56.0;
                       action:@selector(reloadTapped)
             forControlEvents:UIControlEventTouchUpInside];
     [_panel addSubview:_reloadButton];
+
+    _closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_closeButton setImage:[UIImage systemImageNamed:@"xmark.circle.fill"]
+                  forState:UIControlStateNormal];
+    _closeButton.tintColor = UIColor.secondaryLabelColor;
+    [_closeButton addTarget:self
+                     action:@selector(closeTapped)
+           forControlEvents:UIControlEventTouchUpInside];
+    [_panel addSubview:_closeButton];
 
     _layout = [[UICollectionViewFlowLayout alloc] init];
     _layout.sectionInset = UIEdgeInsetsZero;
@@ -426,62 +521,33 @@ static CGFloat const kSDBubble = 56.0;
     [_emptyBox addSubview:_emptyLabel];
 
     [self loadForceReload:NO];
-    SDLog(@"panel controller ready");
+    SDLog("panel ready");
 }
-
-- (void)applyExpanded:(BOOL)expanded {
-    if (_expanded == expanded) {
-        return;
-    }
-    _expanded = expanded;
-    _glyphView.hidden = expanded;
-    _panel.hidden = !expanded;
-    if (expanded && _names.count == 0 && !_loading) {
-        [self loadForceReload:NO];
-    }
-    [self.view setNeedsLayout];
-}
-
-- (void)reloadNow {
-    [self reloadTapped];
-}
-
-#pragma mark Layout
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
 
-    BOOL wide = CGRectGetWidth(self.view.bounds) > kSDExpandedMinWidth;
-    if (wide != _expanded) {
-        [self applyExpanded:wide];
-    }
-    [self layoutChrome];
-}
-
-- (void)layoutChrome {
     CGRect bounds = self.view.bounds;
+    _dim.frame = bounds;
 
-    if (!_expanded) {
-        CGFloat side = MIN(CGRectGetWidth(bounds), CGRectGetHeight(bounds)) * 0.56;
-        _glyphView.frame = CGRectMake((CGRectGetWidth(bounds) - side) * 0.5,
-                                      (CGRectGetHeight(bounds) - side) * 0.5,
-                                      side, side);
-        return;
+    CGFloat width = MIN(CGRectGetWidth(bounds) - 32.0, 380.0);
+    CGFloat height = MIN(CGRectGetHeight(bounds) - 170.0, 500.0);
+    if (height < 300.0) {
+        height = MAX(240.0, CGRectGetHeight(bounds) - 40.0);
     }
-
-    _panel.frame = bounds;
+    _panel.frame = CGRectMake((CGRectGetWidth(bounds) - width) * 0.5,
+                              (CGRectGetHeight(bounds) - height) * 0.5, width, height);
     _blur.frame = _panel.bounds;
 
     CGFloat pad = 18.0;
-    _titleLabel.frame = CGRectMake(pad, 14.0,
-                                   CGRectGetWidth(bounds) - pad * 2.0 - 40.0, 36.0);
-    _reloadButton.frame = CGRectMake(CGRectGetWidth(bounds) - pad - 30.0,
-                                     17.0, 30.0, 30.0);
+    CGFloat panelWidth = CGRectGetWidth(_panel.bounds);
+    _titleLabel.frame = CGRectMake(pad, 14.0, panelWidth - pad * 3.0 - 64.0, 36.0);
+    _reloadButton.frame = CGRectMake(panelWidth - pad - 60.0, 17.0, 30.0, 30.0);
+    _closeButton.frame = CGRectMake(panelWidth - pad - 30.0, 17.0, 30.0, 30.0);
 
     CGFloat gridTop = 60.0;
-    CGRect gridFrame = CGRectMake(pad, gridTop,
-                                  CGRectGetWidth(bounds) - pad * 2.0,
-                                  MAX(0.0, CGRectGetHeight(bounds) - gridTop - 12.0));
+    CGRect gridFrame = CGRectMake(pad, gridTop, panelWidth - pad * 2.0,
+                                  MAX(0.0, CGRectGetHeight(_panel.bounds) - gridTop - 12.0));
     _grid.frame = gridFrame;
 
     CGFloat spacing = 8.0;
@@ -497,7 +563,7 @@ static CGFloat const kSDBubble = 56.0;
     _emptyBox.frame = gridFrame;
     _spinner.center = CGPointMake(CGRectGetMidX(_emptyBox.bounds), 22.0);
     _emptyLabel.frame = CGRectMake(12.0, 48.0,
-                                   CGRectGetWidth(_emptyBox.bounds) - 24.0, 64.0);
+                                   CGRectGetWidth(_emptyBox.bounds) - 24.0, 96.0);
 }
 
 #pragma mark Data
@@ -527,13 +593,12 @@ static CGFloat const kSDBubble = 56.0;
     if (_names.count == 0) {
         _grid.hidden = YES;
         _emptyBox.hidden = NO;
-        _emptyLabel.text = @"没读到快捷指令。\n先去「快捷指令」里建一个，再点右上角刷新。";
+        _emptyLabel.text = @"没读到快捷指令。\n在「设置 › 控制中心 › 快捷指令面板」里\n手动填几个快捷指令的名字，再点右上角刷新。";
     } else {
         _emptyBox.hidden = YES;
         _grid.hidden = NO;
         [_grid reloadData];
     }
-    [self.view setNeedsLayout];
 }
 
 #pragma mark Actions
@@ -545,6 +610,17 @@ static CGFloat const kSDBubble = 56.0;
     [_spinner startAnimating];
     _loading = NO;
     [self loadForceReload:YES];
+    SDLog("panel reload");
+}
+
+- (void)reloadNow {
+    [self reloadTapped];
+}
+
+- (void)closeTapped {
+    if (self.onClose) {
+        self.onClose();
+    }
 }
 
 #pragma mark Grid
@@ -559,7 +635,7 @@ static CGFloat const kSDBubble = 56.0;
     SDTileCell *tile = (SDTileCell *)[collectionView
         dequeueReusableCellWithReuseIdentifier:@"SDTileCell"
                                   forIndexPath:indexPath];
-    [tile bindName:_names[(NSUInteger)indexPath.item]];
+    [tile bindName:_names[(NSUInteger)indexPath.item] showCaptions:_showCaptions];
     return tile;
 }
 
@@ -569,50 +645,134 @@ static CGFloat const kSDBubble = 56.0;
     if ((NSUInteger)indexPath.item >= _names.count) {
         return;
     }
-    if (self.onRun) {
-        self.onRun(_names[(NSUInteger)indexPath.item]);
+    if (self.onPick) {
+        self.onPick(_names[(NSUInteger)indexPath.item]);
     }
 }
 
 @end
 
-#pragma mark - Overlay host
+#pragma mark - Panel window
 
-// Shown by being added as a child of whatever controller owns the Control
-// Center window. No presentation, no transition, no window scene.
-static __weak UIViewController *SDCurrentPanelHost = nil;
-static UIWindow *SDOverlayWindow = nil;
+static UIWindow *SDPanelWindow = nil;
+static NSTimeInterval SDLastOpen = 0.0;
 
-@interface SDPanelHost : UIViewController
-@property (nonatomic, assign) BOOL asWindowRoot;
-- (void)closePanel;
-@end
-
-@implementation SDPanelHost
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = UIColor.clearColor;
+static void SDClosePanel(void) {
+    if (SDPanelWindow == nil) {
+        return;
+    }
+    SDLog("panel closed");
+    UIWindow *window = SDPanelWindow;
+    SDPanelWindow = nil;
+    window.hidden = YES;
+    window.rootViewController = nil;
 }
 
-- (void)closePanel {
-    SDLog(@"panel closed");
-    SDCurrentPanelHost = nil;
+// The panel goes into the scene that holds the topmost window (Control
+// Center's while Control Center is open, the home screen otherwise), at a
+// level just above it: nothing in that scene can then cover it.
+static UIWindowScene *SDPickScene(CGFloat *outLevel) {
+    UIWindowScene *bestScene = nil;
+    NSInteger bestState = -1;
+    CGFloat bestLevel = -1.0;
 
-    if (self.asWindowRoot) {
-        UIWindow *window = SDOverlayWindow;
-        SDOverlayWindow = nil;
-        window.hidden = YES;
-        window.rootViewController = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) {
+            continue;
+        }
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        CGFloat level = 0.0;
+        NSMutableString *roots = [NSMutableString string];
+        for (UIWindow *window in windowScene.windows) {
+            if (window.windowLevel > level) {
+                level = window.windowLevel;
+            }
+            [roots appendFormat:@"%@/%.0f ", NSStringFromClass(window.rootViewController.class),
+                                       (double)window.windowLevel];
+        }
+
+        NSInteger state = 0;
+        switch (windowScene.activationState) {
+        case UISceneActivationStateForegroundActive:
+            state = 2;
+            break;
+        case UISceneActivationStateForegroundInactive:
+            state = 1;
+            break;
+        default:
+            state = 0;
+            break;
+        }
+
+        SDLog("scene %{public}@ state=%ld level=%.0f windows=[%{public}@]",
+              NSStringFromClass(windowScene.class), (long)state, (double)level, roots);
+
+        if (state > bestState || (state == bestState && level > bestLevel)) {
+            bestScene = windowScene;
+            bestState = state;
+            bestLevel = level;
+        }
+    }
+
+    if (outLevel != NULL) {
+        *outLevel = MAX(bestLevel, 1000.0);
+    }
+    return bestScene;
+}
+
+static void SDOpenPanel(id context) {
+    if (SDPanelWindow != nil) {
+        SDClosePanel();
         return;
     }
 
-    [self willMoveToParentViewController:nil];
-    [self.view removeFromSuperview];
-    [self removeFromParentViewController];
-}
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - SDLastOpen < 0.6) {
+        SDLog("panel open ignored (debounce)");
+        return;
+    }
+    SDLastOpen = now;
 
-@end
+    CGFloat level = 0.0;
+    UIWindowScene *scene = SDPickScene(&level);
+    if (scene == nil) {
+        SDLogErr("no window scene, cannot show the panel");
+        return;
+    }
+
+    UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
+    window.windowLevel = level + 100.0;
+    window.frame = scene.coordinateSpace.bounds;
+    window.backgroundColor = UIColor.clearColor;
+
+    SDPanelController *panel = [[SDPanelController alloc] init];
+    panel.onClose = ^{
+      SDClosePanel();
+    };
+    panel.onPick = ^(NSString *name) {
+      SDLog("picked %{public}@", name);
+      SDClosePanel();
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                     dispatch_get_main_queue(), ^{
+                       SDRunShortcut(name, context);
+                     });
+    };
+
+    window.rootViewController = panel;
+    window.hidden = NO;
+
+    SDPanelWindow = window;
+
+    SDLog("panel shown: scene=%{public}@ level=%.0f frame=%.0fx%.0f",
+          NSStringFromClass(scene.class), (double)window.windowLevel,
+          (double)CGRectGetWidth(window.frame), (double)CGRectGetHeight(window.frame));
+
+    panel.view.alpha = 0.0;
+    [UIView animateWithDuration:0.2
+                     animations:^{
+                       panel.view.alpha = 1.0;
+                     }];
+}
 
 #pragma mark - Running a shortcut
 
@@ -627,7 +787,7 @@ static void SDOpenURLThroughWorkspace(NSURL *url) {
     SEL openSelector = NSSelectorFromString(@"openURL:");
     if (workspace != nil && [workspace respondsToSelector:openSelector]) {
         ((BOOL(*)(id, SEL, id))objc_msgSend)(workspace, openSelector, url);
-        SDLog(@"opened via LSApplicationWorkspace");
+        SDLog("opened via LSApplicationWorkspace");
     }
 }
 
@@ -645,12 +805,12 @@ static void SDRunShortcut(NSString *name, id context) {
     if (url == nil) {
         return;
     }
-    SDLog(@"run: %@", name);
+    SDLog("run %{public}@", name);
 
     SEL opener = NSSelectorFromString(@"openURL:completionHandler:");
     if (context != nil && [context respondsToSelector:opener]) {
         ((void (*)(id, SEL, id, id))objc_msgSend)(context, opener, url, ^(BOOL ok) {
-          SDLog(@"context open ok=%d", ok);
+          SDLog("context open ok=%d", (int)ok);
         });
         return;
     }
@@ -660,7 +820,7 @@ static void SDRunShortcut(NSString *name, id context) {
     if ([app respondsToSelector:appOpener]) {
         ((void (*)(id, SEL, id, id, id))objc_msgSend)(
             app, appOpener, url, @{}, ^(BOOL ok) {
-              SDLog(@"app open ok=%d", ok);
+              SDLog("app open ok=%d", (int)ok);
               if (!ok) {
                   SDOpenURLThroughWorkspace(url);
               }
@@ -671,347 +831,206 @@ static void SDRunShortcut(NSString *name, id context) {
     SDOpenURLThroughWorkspace(url);
 }
 
-#pragma mark - Presenting the panel
+#pragma mark - Settings page
 
-static void SDPresentShortcutPanel(UIViewController *from, id context) {
-    if (SDCurrentPanelHost != nil) {
-        SDLog(@"panel already on screen");
+// A compiled PSListController subclass: CCSupport instantiates it by the name
+// in Info.plist (CCSPreferencesRootListController) once Settings has loaded
+// this bundle, so it has to exist as a real class in the binary.
+
+@interface SDRootListController : PSListController
+@end
+
+// A button row's action: PSSpecifier has -setButtonAction:; when it does not,
+// the string property is what PSListController's plist loader would leave.
+static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
+    SEL setter = NSSelectorFromString(@"setButtonAction:");
+    if ([specifier respondsToSelector:setter]) {
+        ((void (*)(id, SEL, SEL))objc_msgSend)(specifier, setter, action);
         return;
     }
+    [specifier setProperty:NSStringFromSelector(action) forKey:@"action"];
+}
 
-    UIView *anchor = from.view;
-    UIWindow *window = anchor.window;
-    if (window == nil) {
-        window = UIApplication.sharedApplication.keyWindow;
-    }
-    for (UIWindow *candidate in UIApplication.sharedApplication.windows) {
-        if (candidate.isKeyWindow) {
-            window = candidate;
-            break;
-        }
-    }
+@implementation SDRootListController {
+    NSMutableArray *_rows;
+}
 
-    UIViewController *root = window.rootViewController;
-    if (root == nil) {
-        root = from;
+- (id)readPreferenceValue:(PSSpecifier *)specifier {
+    NSString *key = [specifier propertyForKey:@"key"];
+    id value = SDPreference(key);
+    if (value != nil) {
+        return value;
     }
-    if (root == nil) {
-        SDLog(@"no host controller, giving up");
+    return [specifier propertyForKey:@"default"];
+}
+
+- (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
+    NSString *key = [specifier propertyForKey:@"key"];
+    if (key.length == 0) {
         return;
     }
-
-    SDPanelHost *host = [[SDPanelHost alloc] init];
-    SDCurrentPanelHost = host;
-
-    // ── build the content ───────────────────────────────────────────────────
-    [host loadViewIfNeeded];
-    CGRect windowBounds = window.bounds;
-    if (CGRectGetWidth(windowBounds) < 1.0) {
-        windowBounds = UIScreen.mainScreen.bounds;
-    }
-    host.view.frame = windowBounds;
-    host.view.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-
-    UIView *dim = [[UIView alloc] initWithFrame:host.view.bounds];
-    dim.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
-    dim.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    UITapGestureRecognizer *dimTap =
-        [[UITapGestureRecognizer alloc] initWithTarget:host
-                                                action:@selector(closePanel)];
-    [dim addGestureRecognizer:dimTap];
-    [host.view addSubview:dim];
-
-    CGFloat width = MIN(CGRectGetWidth(host.view.bounds) - 32.0, 360.0);
-    CGFloat height = MIN(CGRectGetHeight(host.view.bounds) - 150.0, 470.0);
-    if (height < 260.0) {
-        height = MAX(220.0, CGRectGetHeight(host.view.bounds) - 30.0);
-    }
-    CGRect cardRect =
-        CGRectMake((CGRectGetWidth(host.view.bounds) - width) * 0.5,
-                   (CGRectGetHeight(host.view.bounds) - height) * 0.5, width, height);
-
-    SDTileController *panel = [[SDTileController alloc] init];
-    __weak SDPanelHost *weakHost = host;
-    panel.onRun = ^(NSString *name) {
-      SDLog(@"chosen: %@", name);
-      [weakHost closePanel];
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                   (int64_t)(0.20 * NSEC_PER_SEC)),
-                     dispatch_get_main_queue(), ^{
-                       SDRunShortcut(name, context);
-                     });
-    };
-    [host addChildViewController:panel];
-    panel.view.frame = cardRect;
-    panel.view.autoresizingMask =
-        UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin |
-        UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
-    [host.view addSubview:panel.view];
-    [panel didMoveToParentViewController:host];
-    [panel.view layoutIfNeeded];
-    [panel applyExpanded:YES];
-    [panel.view layoutIfNeeded];
-
-    // Explicit close button, so closing never depends on the backdrop.
-    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    [close setImage:[UIImage systemImageNamed:@"xmark.circle.fill"]
-           forState:UIControlStateNormal];
-    close.tintColor = [UIColor colorWithWhite:1.0 alpha:0.55];
-    close.frame = CGRectMake(CGRectGetMaxX(cardRect) - 34.0,
-                             CGRectGetMinY(cardRect) - 38.0, 32.0, 32.0);
-    close.autoresizingMask =
-        UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
-    [close addTarget:host
-              action:@selector(closePanel)
-    forControlEvents:UIControlEventTouchUpInside];
-    [host.view addSubview:close];
-
-    // ── attach: private window, pinned above Control Center ─────────────────
-    // A new UIWindow at a very high level is the one surface neither Control
-    // Center nor SpringBoard can put behind anything. It also survives Control
-    // Center collapsing, which a child view controller would not.
-    UIWindow *overlay = nil;
-    if (@available(iOS 13.0, *)) {
-        UIWindowScene *scene = window.windowScene;
-        if (scene == nil) {
-            for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
-                if ([candidate isKindOfClass:[UIWindowScene class]] &&
-                    candidate.activationState == UISceneActivationStateForegroundActive) {
-                    scene = (UIWindowScene *)candidate;
-                    break;
-                }
-            }
-        }
-        if (scene != nil) {
-            overlay = [[UIWindow alloc] initWithWindowScene:scene];
-        }
-    }
-
-    BOOL attached = NO;
-    if (overlay != nil) {
-        overlay.frame = windowBounds;
-        overlay.windowLevel = 100000.0;
-        overlay.backgroundColor = UIColor.clearColor;
-        host.asWindowRoot = YES;
-        overlay.rootViewController = host;
-        overlay.hidden = NO;
-        SDOverlayWindow = overlay;
-        attached = YES;
-        SDLog(@"panel in private window level=%.0f scene=%@",
-              (double)overlay.windowLevel,
-              NSStringFromClass(overlay.windowScene.class));
-    }
-
-    if (!attached) {
-        // No window scene available (very old host): fall back to a child of
-        // the controller that owns the tile. Still a plain addSubview.
-        [root addChildViewController:host];
-        [root.view addSubview:host.view];
-        [host didMoveToParentViewController:root];
-        SDLog(@"panel attached inside %@ (%@)",
-              NSStringFromClass(root.class), NSStringFromClass(window.class));
-    }
-
-    // ── animate ─────────────────────────────────────────────────────────────
-    host.view.alpha = 0.0;
-    panel.view.transform = CGAffineTransformMakeScale(0.94, 0.94);
-    [UIView animateWithDuration:0.22
-                          delay:0.0
-                        options:UIViewAnimationOptionCurveEaseOut |
-                                UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-                       host.view.alpha = 1.0;
-                       panel.view.transform = CGAffineTransformIdentity;
-                     }
-                     completion:nil];
+    CFPreferencesSetAppValue((__bridge CFStringRef)key,
+                             (__bridge CFPropertyListRef)value,
+                             CFSTR(SD_PACKAGE_ID));
+    CFPreferencesAppSynchronize(CFSTR(SD_PACKAGE_ID));
+    notify_post(SD_CHANGED_NOTIFICATION);
+    SDLog("setting %{public}@ written", key);
 }
 
-#pragma mark - Settings page (built at runtime)
-
-// Resolved entirely through the ObjC runtime: PSListController only exists in
-// Preferences, and linking it would make this bundle fail to load in
-// SpringBoard (where the module actually lives).
-
-static void SDOpenURL(NSURL *url) {
-    if (url == nil) {
-        return;
-    }
-    dispatch_async(dispatch_get_main_queue(), ^{
-      UIApplication *app = UIApplication.sharedApplication;
-      if ([app respondsToSelector:@selector(openURL:options:completionHandler:)]) {
-          [app openURL:url options:@{} completionHandler:nil];
-      }
-    });
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"快捷指令面板";
+    SDLog("settings page loaded");
 }
 
-static id SDGroupSpecifier(NSString *name, NSString *footer) {
-    Class specifierClass = NSClassFromString(@"PSSpecifier");
-    if (specifierClass == Nil) {
-        return nil;
+- (NSArray *)specifiers {
+    if (_rows != nil) {
+        return _rows;
     }
-    id spec = ((id(*)(id, SEL, id))objc_msgSend)(
-        specifierClass, @selector(groupSpecifierWithName:), name);
-    if (spec != nil && footer != nil) {
-        ((void(*)(id, SEL, id, id))objc_msgSend)(
-            spec, @selector(setProperty:forKey:), footer, @"footerText");
+
+    NSMutableArray *rows = [NSMutableArray array];
+    if (NSClassFromString(@"PSSpecifier") == Nil) {
+        SDLogErr("Preferences framework absent: settings page has no rows");
+        _rows = rows;
+        return _rows;
     }
-    return spec;
+    SEL getter = @selector(readPreferenceValue:);
+    SEL setter = @selector(setPreferenceValue:specifier:);
+
+    PSSpecifier *intro =
+        [PSSpecifier groupSpecifierWithName:@"怎么用"];
+    [intro setProperty:@"点控制中心里的「快捷指令面板」磁贴，面板会盖在控制中心上面，列出下面这份名单。点任意一个就跑它。"
+                 forKey:@"footerText"];
+    [rows addObject:intro];
+
+    PSSpecifier *showNames = [PSSpecifier preferenceSpecifierNamed:@"显示快捷指令名称"
+                                                            target:self
+                                                               set:setter
+                                                               get:getter
+                                                            detail:Nil
+                                                              cell:SDPSCellSwitch
+                                                              edit:Nil];
+    [showNames setProperty:@"ShowNames" forKey:@"key"];
+    [showNames setProperty:@"ShowNames" forKey:@"id"];
+    [showNames setProperty:@YES forKey:@"default"];
+    [showNames setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
+    [showNames setProperty:SD_CHANGED_NOTIFICATION_NS forKey:@"PostNotification"];
+    [rows addObject:showNames];
+
+    PSSpecifier *haptics = [PSSpecifier preferenceSpecifierNamed:@"点按震动反馈"
+                                                          target:self
+                                                             set:setter
+                                                             get:getter
+                                                          detail:Nil
+                                                            cell:SDPSCellSwitch
+                                                            edit:Nil];
+    [haptics setProperty:@"Haptics" forKey:@"key"];
+    [haptics setProperty:@"Haptics" forKey:@"id"];
+    [haptics setProperty:@YES forKey:@"default"];
+    [haptics setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
+    [haptics setProperty:SD_CHANGED_NOTIFICATION_NS forKey:@"PostNotification"];
+    [rows addObject:haptics];
+
+    NSArray<NSString *> *databaseNames = SDDatabaseShortcutNames(YES);
+    NSArray<NSString *> *manualNames = SDManualShortcutNames();
+    NSString *status;
+    if (databaseNames.count > 0) {
+        status = [NSString stringWithFormat:@"已从系统快捷指令库读到 %lu 个；手动名单 %lu 个。",
+                                            (unsigned long)databaseNames.count,
+                                            (unsigned long)manualNames.count];
+    } else {
+        status = [NSString stringWithFormat:
+                               @"这个页面读不到系统快捷指令库（沙盒限制），现在用手动名单：%lu 个。"
+                               @"在下面一行一个写上快捷指令的名字，面板里就会出现。",
+                               (unsigned long)manualNames.count];
+    }
+    PSSpecifier *statusGroup = [PSSpecifier groupSpecifierWithName:@"状态"];
+    [statusGroup setProperty:status forKey:@"footerText"];
+    [rows addObject:statusGroup];
+
+    PSSpecifier *manualGroup = [PSSpecifier groupSpecifierWithName:@"手动名单"];
+    [manualGroup setProperty:@"一行一个快捷指令的名字；用逗号分隔也可以。名字要和「快捷指令」App 里显示的一致。"
+                      forKey:@"footerText"];
+    [rows addObject:manualGroup];
+
+    PSSpecifier *manual = [PSSpecifier preferenceSpecifierNamed:@"快捷指令名字"
+                                                         target:self
+                                                            set:setter
+                                                            get:getter
+                                                         detail:Nil
+                                                           cell:SDPSCellEditText
+                                                           edit:Nil];
+    [manual setProperty:@"ExtraShortcuts" forKey:@"key"];
+    [manual setProperty:@"ExtraShortcuts" forKey:@"id"];
+    [manual setProperty:@"" forKey:@"default"];
+    [manual setProperty:SD_PACKAGE_ID_NS forKey:@"defaults"];
+    [manual setProperty:SD_CHANGED_NOTIFICATION_NS forKey:@"PostNotification"];
+    [rows addObject:manual];
+
+    [rows addObject:[PSSpecifier emptyGroupSpecifier]];
+
+    PSSpecifier *preview = [PSSpecifier preferenceSpecifierNamed:@"预览面板"
+                                                          target:self
+                                                             set:NULL
+                                                             get:NULL
+                                                          detail:Nil
+                                                            cell:SDPSCellButton
+                                                            edit:Nil];
+    [preview setProperty:@"previewTapped" forKey:@"id"];
+    [preview setProperty:@YES forKey:@"enabled"];
+    SDSetButtonAction(preview, @selector(previewTapped));
+    [rows addObject:preview];
+
+    PSSpecifier *reload = [PSSpecifier preferenceSpecifierNamed:@"重新读取快捷指令"
+                                                         target:self
+                                                            set:NULL
+                                                            get:NULL
+                                                         detail:Nil
+                                                           cell:SDPSCellButton
+                                                           edit:Nil];
+    [reload setProperty:@"reloadTapped" forKey:@"id"];
+    [reload setProperty:@YES forKey:@"enabled"];
+    SDSetButtonAction(reload, @selector(reloadTapped));
+    [rows addObject:reload];
+
+    PSSpecifier *openApp = [PSSpecifier preferenceSpecifierNamed:@"打开「快捷指令」App"
+                                                          target:self
+                                                             set:NULL
+                                                             get:NULL
+                                                          detail:Nil
+                                                            cell:SDPSCellButton
+                                                            edit:Nil];
+    [openApp setProperty:@"openShortcutsTapped" forKey:@"id"];
+    [openApp setProperty:@YES forKey:@"enabled"];
+    SDSetButtonAction(openApp, @selector(openShortcutsTapped));
+    [rows addObject:openApp];
+
+    _rows = rows;
+    return _rows;
 }
 
-static id SDButtonSpecifier(NSString *name, id target, SEL action) {
-    Class specifierClass = NSClassFromString(@"PSSpecifier");
-    if (specifierClass == Nil) {
-        return nil;
-    }
-    id spec = ((id(*)(id, SEL, id, id, SEL, SEL, Class, long, Class))objc_msgSend)(
-        specifierClass,
-        @selector(preferenceSpecifierNamed:target:set:get:detail:cell:edit:),
-        name, target, (SEL)0, (SEL)0, (Class)0, 13L /* PSButtonCell */, (Class)0);
-    if (spec != nil) {
-        ((void(*)(id, SEL, SEL))objc_msgSend)(
-            spec, @selector(setButtonAction:), action);
-    }
-    return spec;
+- (void)previewTapped {
+    SDLog("settings preview tapped");
+    SDOpenPanel(nil);
 }
 
-static NSArray *SDBuildSpecifiers(id target) {
-    NSMutableArray *specs = [NSMutableArray array];
-    NSArray<NSString *> *names = SDShortcutNames(NO);
-
-    id intro = SDGroupSpecifier(
-        @"怎么用",
-        @"在控制中心点磁贴，面板会直接盖在控制中心上并列出全部快捷指令，点任意一个即可运行。");
-    if (intro != nil) {
-        [specs addObject:intro];
-    }
-
-    NSString *status =
-        names.count > 0
-            ? [NSString stringWithFormat:@"已读到 %lu 个快捷指令。",
-                                         (unsigned long)names.count]
-            : @"还没读到快捷指令。先打开「快捷指令」创建一个，再点下面的按钮重读。";
-    id statusSpec = SDGroupSpecifier(@"状态", status);
-    if (statusSpec != nil) {
-        [specs addObject:statusSpec];
-    }
-
-    id preview = SDButtonSpecifier(@"预览面板效果", target, @selector(sdPreview:));
-    if (preview != nil) {
-        [specs addObject:preview];
-    }
-
-    id reload = SDButtonSpecifier(@"重新读取快捷指令", target, @selector(sdReload:));
-    if (reload != nil) {
-        [specs addObject:reload];
-    }
-
-    id open = SDButtonSpecifier(@"打开「快捷指令」App", target,
-                                @selector(sdOpenShortcuts:));
-    if (open != nil) {
-        [specs addObject:open];
-    }
-
-    return specs;
+- (void)reloadTapped {
+    SDLog("settings reload tapped");
+    SDDatabaseShortcutNames(YES);
+    [self reloadSpecifiers];
 }
 
-static void SDPreviewIMP(id self, SEL _cmd, id sender) {
-    UIViewController *host = [[UIViewController alloc] init];
-    host.modalPresentationStyle = UIModalPresentationOverFullScreen;
-    host.view.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
-
-    __weak UIViewController *weakHost = host;
-    SDTileController *panel = [[SDTileController alloc] init];
-    panel.onRun = ^(NSString *name) {
-      NSURLComponents *components =
-          [NSURLComponents componentsWithString:@"shortcuts://run-shortcut"];
-      components.queryItems =
-          @[ [NSURLQueryItem queryItemWithName:@"name" value:name] ];
-      SDOpenURL(components.URL);
-      [weakHost dismissViewControllerAnimated:YES completion:nil];
-    };
-
-    [host addChildViewController:panel];
-    CGFloat width = MIN(CGRectGetWidth(host.view.bounds) - 28.0, 380.0);
-    panel.view.frame = CGRectMake(0, 0, width, kSDExpandedHeight);
-    panel.view.center = CGPointMake(CGRectGetMidX(host.view.bounds),
-                                    CGRectGetMidY(host.view.bounds));
-    panel.view.autoresizingMask =
-        UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin |
-        UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
-    [host.view addSubview:panel.view];
-    [panel didMoveToParentViewController:host];
-    [panel.view layoutIfNeeded];
-
-    [self presentViewController:host animated:YES completion:nil];
-}
-
-static NSArray *SDSpecifiersIMP(id self, SEL _cmd) {
-    return SDBuildSpecifiers(self);
-}
-
-static void SDReloadIMP(id self, SEL _cmd, id sender) {
-    SDShortcutNames(YES);
-    if ([self respondsToSelector:@selector(reloadSpecifiers)]) {
-        ((void(*)(id, SEL))objc_msgSend)(self, @selector(reloadSpecifiers));
+- (void)openShortcutsTapped {
+    UIApplication *app = UIApplication.sharedApplication;
+    NSURL *url = [NSURL URLWithString:@"shortcuts://"];
+    if ([app respondsToSelector:@selector(openURL:options:completionHandler:)]) {
+        [app openURL:url options:@{} completionHandler:nil];
     }
 }
 
-static void SDOpenShortcutsIMP(id self, SEL _cmd, id sender) {
-    SDOpenURL([NSURL URLWithString:@"shortcuts://"]);
-}
+@end
 
-static void SDViewDidLoadIMP(id self, SEL _cmd) {
-    struct objc_super superInfo;
-    superInfo.receiver = self;
-    superInfo.super_class = class_getSuperclass(object_getClass(self));
-    ((void(*)(struct objc_super *, SEL))objc_msgSendSuper)(&superInfo, _cmd);
-    ((void(*)(id, SEL, id))objc_msgSend)(self, @selector(setTitle:),
-                                        @"快捷指令面板");
-    SDLog(@"settings page loaded");
-}
-
-static Class SDRootListControllerClass(void) {
-    static Class cls = Nil;
-    static BOOL attempted = NO;
-    if (attempted) {
-        return cls;
-    }
-    attempted = YES;
-
-    Class base = NSClassFromString(@"PSListController");
-    if (base == Nil) {
-        return Nil;
-    }
-
-    cls = objc_allocateClassPair(base, "SDRootListController", 0);
-    if (cls == Nil) {
-        cls = NSClassFromString(@"SDRootListController");
-        return cls;
-    }
-    class_addMethod(cls, @selector(specifiers), (IMP)SDSpecifiersIMP, "@@:");
-    class_addMethod(cls, @selector(sdPreview:), (IMP)SDPreviewIMP, "v@:@");
-    class_addMethod(cls, @selector(sdReload:), (IMP)SDReloadIMP, "v@:@");
-    class_addMethod(cls, @selector(sdOpenShortcuts:), (IMP)SDOpenShortcutsIMP, "v@:@");
-    class_addMethod(cls, @selector(viewDidLoad), (IMP)SDViewDidLoadIMP, "v@:");
-    objc_registerClassPair(cls);
-    SDLog(@"settings controller registered");
-    return cls;
-}
-
-#pragma mark - Tile content (path 2: a real button)
-
-// Drawn inside the module's own content view controller. A UIControl is the
-// only thing Control Center cannot swallow, so this path works even if the
-// toggle callback never fires.
-
-static void SDTileStubIMP(id self, SEL _cmd) {
-}
-static void SDTileStubArgIMP(id self, SEL _cmd, id arg) {
-}
-static void SDTileStubBoolIMP(id self, SEL _cmd, BOOL arg) {
-}
+#pragma mark - Tile content (a real control inside the tile)
 
 @interface SDTileButtonController : UIViewController
 @end
@@ -1034,13 +1053,10 @@ static void SDTileStubBoolIMP(id self, SEL _cmd, BOOL arg) {
     _plate.layer.cornerCurve = kCACornerCurveContinuous;
     [self.view addSubview:_plate];
 
-    UIImage *glyph = [UIImage systemImageNamed:@"bolt.fill"];
-    if (@available(iOS 13.0, *)) {
-        UIImageSymbolConfiguration *config =
-            [UIImageSymbolConfiguration configurationWithPointSize:27.0
-                                                            weight:UIImageSymbolWeightSemibold];
-        glyph = [UIImage systemImageNamed:@"bolt.fill" withConfiguration:config];
-    }
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:27.0
+                                                        weight:UIImageSymbolWeightSemibold];
+    UIImage *glyph = [UIImage systemImageNamed:@"bolt.fill" withConfiguration:configuration];
     _icon = [[UIImageView alloc]
         initWithImage:[glyph imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
     _icon.contentMode = UIViewContentModeScaleAspectFit;
@@ -1064,7 +1080,7 @@ static void SDTileStubBoolIMP(id self, SEL _cmd, BOOL arg) {
    forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_hit];
 
-    SDLog(@"tile controller ready");
+    SDLog("tile ready");
 }
 
 - (void)viewDidLayoutSubviews {
@@ -1094,42 +1110,31 @@ static void SDTileStubBoolIMP(id self, SEL _cmd, BOOL arg) {
 }
 
 - (void)tapped {
-    SDLog(@"tile button tapped (%.0fx%.0f)",
-          CGRectGetWidth(self.view.bounds), CGRectGetHeight(self.view.bounds));
-    SDPresentShortcutPanel(self, SDModuleContext);
-}
-
-// Any selector Control Center might send to a toggle content view is answered
-// with a no-op instead of an unrecognized-selector crash.
-+ (BOOL)resolveInstanceMethod:(SEL)sel {
-    NSString *name = NSStringFromSelector(sel);
-    if ([name hasPrefix:@"setSelected"] || [name hasSuffix:@"Selected:"] ||
-        [name containsString:@"Transition"] || [name hasPrefix:@"setGlyph"] ||
-        [name hasPrefix:@"setContent"] || [name hasPrefix:@"setEnabled"] ||
-        [name hasPrefix:@"setHighlighted"]) {
-        class_addMethod(self, sel, (IMP)SDTileStubArgIMP, "v@:@");
-        return YES;
+    SDLog("tile control tapped");
+    if (SDPreferenceBool(@"Haptics", YES)) {
+        UIImpactFeedbackGenerator *generator =
+            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [generator impactOccurred];
     }
-    if ([name hasPrefix:@"set"] && [name hasSuffix:@":"]) {
-        class_addMethod(self, sel, (IMP)SDTileStubBoolIMP, "v@:B");
-        return YES;
-    }
-    if ([name hasPrefix:@"is"] || [name hasSuffix:@"Expanded"]) {
-        class_addMethod(self, sel, (IMP)SDTileStubIMP, "v@:");
-        return YES;
-    }
-    return [super resolveInstanceMethod:sel];
+    SDOpenPanel(SDModuleContext);
 }
 
 @end
 
 #pragma mark - Module
 
-// Kept as a CCUIToggleModule subclass on purpose: that is the class shape this
-// device already loads and displays as a tile, so the tile cannot disappear.
+@interface CCUIContentModuleContext : NSObject
+- (void)openURL:(NSURL *)url completionHandler:(void (^)(BOOL success))handler;
+@end
+
 @interface CCUIToggleModule : NSObject
+- (BOOL)isSelected;
+- (void)setSelected:(BOOL)selected;
 - (void)refreshState;
+- (UIImage *)iconGlyph;
+- (UIColor *)selectedColor;
 - (UIViewController *)contentViewController;
+- (void)setContentModuleContext:(id)context;
 @end
 
 @interface ShortcutDockCC : CCUIToggleModule
@@ -1139,29 +1144,35 @@ static void SDTileStubBoolIMP(id self, SEL _cmd, BOOL arg) {
     SDTileButtonController *_tileController;
 }
 
-// Path 1: Control Center tells us the tile was tapped.
 - (BOOL)isSelected {
     return NO;
 }
 
+// The tile's own tap callback. This is the primary path; the control inside
+// the tile is the second one, so a change in Control Center internals cannot
+// make the module inert.
 - (void)setSelected:(BOOL)selected {
-    SDLog(@"toggle callback (selected=%d)", selected);
-    SDPresentShortcutPanel([self contentViewController], SDModuleContext);
+    SDLog("toggle tapped (selected=%d)", (int)selected);
+    if (SDPreferenceBool(@"Haptics", YES)) {
+        UIImpactFeedbackGenerator *generator =
+            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [generator impactOccurred];
+    }
+    SDOpenPanel(SDModuleContext);
     [self refreshState];
 }
 
-// Path 2: our own button lives in this controller.
 - (UIViewController *)contentViewController {
     if (_tileController == nil) {
         _tileController = [[SDTileButtonController alloc] init];
-        SDLog(@"content view controller created");
+        SDLog("tile controller created");
     }
     return _tileController;
 }
 
 - (void)setContentModuleContext:(id)context {
     SDModuleContext = context;
-    SDLog(@"module context: %@", NSStringFromClass([context class]));
+    SDLog("module context: %{public}@", NSStringFromClass([context class]));
 }
 
 - (UIImage *)iconGlyph {
@@ -1176,11 +1187,6 @@ static void SDTileStubBoolIMP(id self, SEL _cmd, BOOL arg) {
 
 - (UIColor *)selectedColor {
     return [UIColor colorWithRed:1.0 green:0.45 blue:0.35 alpha:1.0];
-}
-
-+ (void)load {
-    SDLog(@"bundle loaded");
-    SDRootListControllerClass();
 }
 
 @end
