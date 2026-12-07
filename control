@@ -1,6 +1,6 @@
 Package: com.shortcutdock.cc
 Name: Shortcut Dock CC
-Version: 1.3.1
+Version: 1.3.2
 Architecture: iphoneos-arm64
 Description: Control Center module that opens a panel listing every Shortcut and runs the one you tap. Rootless / roothide, CCSupport-based.
 Maintainer: mingzi88066

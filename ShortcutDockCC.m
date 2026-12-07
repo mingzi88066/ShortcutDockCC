@@ -908,9 +908,8 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 }
 
 - (NSArray *)specifiers {
-    if (_rows != nil) {
-        return _rows;
-    }
+    // Rebuilt on every call: the cached names arrive from the daemon while
+    // Settings is already running.
 
     NSMutableArray *rows = [NSMutableArray array];
     if (NSClassFromString(@"PSSpecifier") == Nil) {
@@ -1043,6 +1042,16 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     [rows addObject:openApp];
 
     _rows = rows;
+    SDLog("specifiers built: rows=%lu known=%lu", (unsigned long)rows.count,
+          (unsigned long)knownNames.count);
+    // Visible to `icli prefs read com.shortcutdock.cc` even when the log is
+    // gone, so the settings side can be checked without a live listener.
+    NSString *debug = [NSString stringWithFormat:@"rows=%lu known=%lu",
+                                                 (unsigned long)rows.count,
+                                                 (unsigned long)knownNames.count];
+    CFPreferencesSetAppValue(CFSTR("SettingsDebug"), (__bridge CFPropertyListRef)debug,
+                             CFSTR(SD_PACKAGE_ID));
+    CFPreferencesAppSynchronize(CFSTR(SD_PACKAGE_ID));
     return _rows;
 }
 
