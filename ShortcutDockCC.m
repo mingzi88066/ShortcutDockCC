@@ -1262,10 +1262,16 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
-    if ((NSUInteger)indexPath.row >= _rows.count) {
-        return;
+    // Let the framework map the row; a hand-computed index drifts as soon as a
+    // group row is counted differently.
+    PSSpecifier *specifier = nil;
+    SEL lookup = NSSelectorFromString(@"specifierAtIndexPath:");
+    if ([self respondsToSelector:lookup]) {
+        specifier = ((id(*)(id, SEL, id))objc_msgSend)(self, lookup, indexPath);
     }
-    PSSpecifier *specifier = _rows[(NSUInteger)indexPath.row];
+    if (specifier == nil && (NSUInteger)indexPath.row < _rows.count) {
+        specifier = _rows[(NSUInteger)indexPath.row];
+    }
     NSString *name = [specifier propertyForKey:@"value"];
     NSString *key = [specifier propertyForKey:@"key"];
     if (![key isEqualToString:@"SelectedShortcut"] ||
