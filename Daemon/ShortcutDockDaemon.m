@@ -89,6 +89,7 @@ static NSArray<NSString *> *SDReadDatabase(void) {
 
         NSMutableOrderedSet<NSString *> *names = [NSMutableOrderedSet orderedSet];
         NSMutableDictionary<NSString *, NSString *> *ids = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSDictionary *> *icons = [NSMutableDictionary dictionary];
         for (NSString *table in ranked) {
             NSArray<NSString *> *columns = SDColumnNames(db, table);
             if (![columns containsObject:@"ZNAME"]) {
@@ -134,12 +135,43 @@ static NSArray<NSString *> *SDReadDatabase(void) {
                 }
             }
         }
+        // Icons: ZSHORTCUT.ZICON -> ZSHORTCUTICON (glyph code point + colour).
+        if ([tables containsObject:@"ZSHORTCUT"] && [tables containsObject:@"ZSHORTCUTICON"]) {
+            NSString *iconSQL = @"SELECT s.ZNAME, i.ZGLYPHNUMBER, i.ZBACKGROUNDCOLORVALUE "
+                                 "FROM ZSHORTCUT s JOIN ZSHORTCUTICON i ON s.ZICON = i.Z_PK "
+                                 "WHERE s.ZNAME IS NOT NULL AND i.ZGLYPHNUMBER IS NOT NULL";
+            sqlite3_stmt *statement = NULL;
+            if (sqlite3_prepare_v2(db, iconSQL.UTF8String, -1, &statement, NULL) == SQLITE_OK) {
+                while (sqlite3_step(statement) == SQLITE_ROW) {
+                    const unsigned char *text = sqlite3_column_text(statement, 0);
+                    if (text == NULL) {
+                        continue;
+                    }
+                    NSString *name = [NSString stringWithUTF8String:(const char *)text];
+                    long long glyph = sqlite3_column_int64(statement, 1);
+                    long long background = sqlite3_column_int64(statement, 2);
+                    if (name.length > 0) {
+                        icons[name] = @{ @"glyph": @(glyph), @"bg": @(background) };
+                    }
+                }
+                sqlite3_finalize(statement);
+            }
+        }
+
         sqlite3_close(db);
+        BOOL hasIcons = icons.count > 0;
         if (ids.count > 0) {
             CFPreferencesSetAppValue(CFSTR("KnownShortcutIDs"),
                                      (__bridge CFPropertyListRef)ids, CFSTR(SD_DOMAIN));
             CFPreferencesAppSynchronize(CFSTR(SD_DOMAIN));
             DLog("cached %lu name->uuid pairs", (unsigned long)ids.count);
+        }
+
+        if (hasIcons) {
+            CFPreferencesSetAppValue(CFSTR("KnownShortcutIcons"),
+                                     (__bridge CFPropertyListRef)icons, CFSTR(SD_DOMAIN));
+            CFPreferencesAppSynchronize(CFSTR(SD_DOMAIN));
+            DLog("cached %lu shortcut icons", (unsigned long)icons.count);
         }
 
         DLog("db %{public}@ tables=%lu names=%lu", path, (unsigned long)tables.count,

@@ -897,6 +897,57 @@ static BOOL SDRunThroughWorkflowKit(NSString *name, NSString *identifier) {
 }
 
 
+// Renders the selected shortcut's own icon through WorkflowKit's icon drawer.
+static UIImage *SDShortcutIconForSelection(CGFloat size) {
+    NSString *name = SDSelectedShortcut();
+    id icons = SDPreference(@"KnownShortcutIcons");
+    if (name.length == 0 || ![icons isKindOfClass:NSDictionary.class]) {
+        return nil;
+    }
+    NSDictionary *entry = icons[name];
+    if (![entry isKindOfClass:NSDictionary.class]) {
+        return nil;
+    }
+    long long glyph = [entry[@"glyph"] longLongValue];
+    if (glyph <= 0) {
+        return nil;
+    }
+
+    static void *workflowKit = NULL;
+    if (workflowKit == NULL) {
+        workflowKit = dlopen("/System/Library/PrivateFrameworks/WorkflowKit.framework/WorkflowKit",
+                             RTLD_LAZY);
+    }
+    Class drawerClass = NSClassFromString(@"WFWorkflowIconDrawer");
+    if (drawerClass == Nil) {
+        return nil;
+    }
+
+    @try {
+        id drawer = ((id(*)(id, SEL))objc_msgSend)(drawerClass, @selector(alloc));
+        drawer = ((id(*)(id, SEL))objc_msgSend)(drawer, @selector(init));
+        SEL setGlyph = NSSelectorFromString(@"setGlyphCharacter:");
+        if ([drawer respondsToSelector:setGlyph]) {
+            ((void (*)(id, SEL, unsigned short))objc_msgSend)(drawer, setGlyph,
+                                                              (unsigned short)glyph);
+        }
+        SEL setSize = NSSelectorFromString(@"setGlyphSize:");
+        if ([drawer respondsToSelector:setSize]) {
+            ((void (*)(id, SEL, double))objc_msgSend)(drawer, setSize, (double)size);
+        }
+        SEL imageSelector = NSSelectorFromString(@"imageWithSize:scale:");
+        if ([drawer respondsToSelector:imageSelector]) {
+            UIImage *image = ((id(*)(id, SEL, CGSize, CGFloat))objc_msgSend)(
+                drawer, imageSelector, CGSizeMake(size, size), UIScreen.mainScreen.scale);
+            if (image != nil) {
+                return image;
+            }
+        }
+    } @catch (__unused NSException *exception) {
+    }
+    return nil;
+}
+
 static void SDRunShortcut(NSString *name, id context) {
     if (name.length == 0) {
         NSArray<NSString *> *known = SDKnownShortcutNames();
@@ -1479,6 +1530,32 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     [self.view addGestureRecognizer:gesture];
 
     SDLog("tile ready");
+    [self refreshIcon];
+
+    // The selected shortcut can change while the tile is on screen.
+    static int changeToken = 0;
+    if (changeToken == 0) {
+        notify_register_dispatch(SD_CHANGED_NOTIFICATION, &changeToken,
+                                 dispatch_get_main_queue(), ^(int token) {
+                                   [self refreshIcon];
+                                 });
+    }
+}
+
+- (void)refreshIcon {
+    UIImage *custom = SDShortcutIconForSelection(30.0);
+    if (custom != nil) {
+        _icon.image = [custom imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+        _icon.tintColor = nil;
+        SDLog("tile icon rendered for the selected shortcut");
+        return;
+    }
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:27.0
+                                                        weight:UIImageSymbolWeightSemibold];
+    UIImage *glyph = [UIImage systemImageNamed:@"bolt.fill" withConfiguration:configuration];
+    _icon.image = [glyph imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    _icon.tintColor = UIColor.whiteColor;
 }
 
 - (void)viewDidLayoutSubviews {
