@@ -937,6 +937,8 @@ static UIImage *SDShortcutIconForSelection(CGFloat size) {
         return nil;
     }
     long long glyph = [entry[@"glyph"] longLongValue];
+    SDWriteDebug(@"IconRender",
+                 [NSString stringWithFormat:@"glyph=%lld name=%@", glyph, name]);
     if (glyph <= 0) {
         return nil;
     }
@@ -1503,11 +1505,62 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:NO];
     SDWriteDebug(@"DidSelect",
                  [NSString stringWithFormat:@"row=%ld section=%ld",
                                             (long)indexPath.row, (long)indexPath.section]);
-    return;
+
+    PSSpecifier *specifier = nil;
+    SEL lookup = NSSelectorFromString(@"specifierAtIndexPath:");
+    if ([self respondsToSelector:lookup]) {
+        specifier = ((id(*)(id, SEL, id))objc_msgSend)(self, lookup, indexPath);
+    }
+    if (specifier == nil && (NSUInteger)indexPath.row < _rows.count) {
+        specifier = _rows[(NSUInteger)indexPath.row];
+    }
+    NSString *name = [specifier propertyForKey:@"value"];
+    NSString *key = [specifier propertyForKey:@"key"];
+    if ([key isEqualToString:@"SelectedShortcut"] && [name isKindOfClass:NSString.class] &&
+        name.length > 0) {
+        CFPreferencesSetAppValue(CFSTR("SelectedShortcut"), (__bridge CFPropertyListRef)name,
+                                 CFSTR(SD_PACKAGE_ID));
+        CFPreferencesAppSynchronize(CFSTR(SD_PACKAGE_ID));
+        notify_post(SD_CHANGED_NOTIFICATION);
+        SDWriteDebug(@"SelectedBy", name);
+        SDLog("shortcut selected: %{public}@", name);
+        [self rebuildRowsAndReloadTable];
+    }
+
+    [tableView deselectRowAtIndexPath:indexPath animated:NO];
+}
+
+// Rebuilds the row array and reloads the real table, marking the choice.
+- (void)rebuildRowsAndReloadTable {
+    _rows = nil;
+    NSArray *fresh = [self specifiers];
+    if ([self respondsToSelector:NSSelectorFromString(@"setSpecifiers:")]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setSpecifiers:),
+                                              [fresh mutableCopy]);
+    } else {
+        [self setValue:[fresh mutableCopy] forKey:@"_specifiers"];
+    }
+    @try {
+        UITableView *table = [self valueForKey:@"table"];
+        if ([table isKindOfClass:UITableView.class]) {
+            [table reloadData];
+        }
+    } @catch (__unused NSException *exception) {
+    }
+
+    NSString *firstTitle = @"?";
+    if (_rows.count > 0) {
+        firstTitle = [_rows.firstObject propertyForKey:@"label"]
+                         ?: [_rows.firstObject propertyForKey:@"name"]
+                         ?: @"?";
+    }
+    SDWriteDebug(@"ListDebug",
+                 [NSString stringWithFormat:@"rows=%lu first=%@ selected=%@",
+                                            (unsigned long)_rows.count, firstTitle,
+                                            SDSelectedShortcut() ?: @"nil"]);
 }
 
 // The framework's only way into a child pane; record it and refuse it.
@@ -1765,6 +1818,7 @@ static void SDCallSuperVoid(id self, SEL command) {
     // Control Center draws the module's glyph, not its content view, so the
     // selected shortcut's own icon has to be handed to it here.
     UIImage *shortcutIcon = SDSelectedShortcutIcon(60.0);
+    SDWriteDebug(@"IconGlyph", [NSString stringWithFormat:@"called cls=%@", shortcutIcon ? NSStringFromClass(shortcutIcon.class) : @"nil"]);
     if (shortcutIcon != nil) {
         return [shortcutIcon imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
     }
