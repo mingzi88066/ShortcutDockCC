@@ -28,6 +28,17 @@ jobs:
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
           test -d "$HOME/theos/makefiles"
 
+      - name: Install Theos Linux toolchain
+        run: |
+          set -euo pipefail
+          if [ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ]; then
+            mkdir -p "$THEOS/toolchain"
+            curl -fL --retry 5 --retry-delay 3 -o /tmp/tc.tar.xz \
+              https://github.com/theos/toolchain/releases/latest/download/linux-toolchain.tar.xz
+            tar -xJf /tmp/tc.tar.xz -C "$THEOS/toolchain"
+          fi
+          ls "$THEOS/toolchain/linux/iphone/bin" | head
+
       - name: Install iPhone SDK
         run: |
           set -euo pipefail
