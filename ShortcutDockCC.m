@@ -1236,6 +1236,14 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
                                                  (long)tableRows, (long)sections,
                                                  (unsigned long)known];
     SDLog("settings view appeared: %{public}@", debug);
+
+    // What the navigation stack holds right now: a blank pushed page shows up
+    // by class name here.
+    NSMutableArray<NSString *> *stack = [NSMutableArray array];
+    for (UIViewController *controller in self.navigationController.viewControllers) {
+        [stack addObject:NSStringFromClass(controller.class) ?: @"?"];
+    }
+    SDWriteDebug(@"NavStack", [stack componentsJoinedByString:@","]);
     CFPreferencesSetAppValue(CFSTR("SettingsDebug"), (__bridge CFPropertyListRef)debug,
                              CFSTR(SD_PACKAGE_ID));
     CFPreferencesAppSynchronize(CFSTR(SD_PACKAGE_ID));
@@ -1415,7 +1423,13 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
     SDLog("shortcut selected: %{public}@", name);
 
     _rows = nil;
-    [self reloadSpecifiers];
+    NSArray *fresh = [self specifiers];
+    if ([self respondsToSelector:NSSelectorFromString(@"setSpecifiers:")]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setSpecifiers:),
+                                              [fresh mutableCopy]);
+    } else {
+        [self setValue:[fresh mutableCopy] forKey:@"_specifiers"];
+    }
     @try {
         UITableView *table = [self valueForKey:@"table"];
         if ([table isKindOfClass:UITableView.class]) {
@@ -1428,37 +1442,16 @@ static void SDSetButtonAction(PSSpecifier *specifier, SEL action) {
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:NO];
+    SDWriteDebug(@"DidSelect",
+                 [NSString stringWithFormat:@"row=%ld section=%ld",
+                                            (long)indexPath.row, (long)indexPath.section]);
+    return;
+}
 
-    // Let the framework map the row; a hand-computed index drifts as soon as a
-    // group row is counted differently.
-    PSSpecifier *specifier = nil;
-    SEL lookup = NSSelectorFromString(@"specifierAtIndexPath:");
-    if ([self respondsToSelector:lookup]) {
-        specifier = ((id(*)(id, SEL, id))objc_msgSend)(self, lookup, indexPath);
-    }
-    if (specifier == nil && (NSUInteger)indexPath.row < _rows.count) {
-        specifier = _rows[(NSUInteger)indexPath.row];
-    }
-    NSString *name = [specifier propertyForKey:@"value"];
-    NSString *key = [specifier propertyForKey:@"key"];
-    if (![key isEqualToString:@"SelectedShortcut"] ||
-        ![name isKindOfClass:NSString.class] || name.length == 0) {
-        return;
-    }
-
-    CFPreferencesSetAppValue(CFSTR("SelectedShortcut"), (__bridge CFPropertyListRef)name,
-                             CFSTR(SD_PACKAGE_ID));
-    CFPreferencesAppSynchronize(CFSTR(SD_PACKAGE_ID));
-    notify_post(SD_CHANGED_NOTIFICATION);
-    SDWriteDebug(@"SelectedBy", name);
-    SDLog("shortcut selected: %{public}@", name);
-
-    _rows = nil;
-    [self reloadSpecifiers];
-    @try {
-        [tableView reloadData];
-    } @catch (__unused NSException *exception) {
-    }
+// The framework's only way into a child pane; record it and refuse it.
+- (void)pushController:(UIViewController *)controller {
+    SDWriteDebug(@"PushCalled", NSStringFromClass(controller.class) ?: @"?");
+    return;
 }
 
 - (void)openShortcutsTapped {
