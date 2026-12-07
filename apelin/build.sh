@@ -1,10 +1,11 @@
 #!/bin/sh
 # Build one Shortcut Dock package for the bootstrap Apelin asked for. The
-# script builds either the original bundle or the "Plus" one, chosen by a
-# marker file so the two can coexist as separate packages:
+# script builds either the original bundle or the Plus one, chosen by a marker
+# file so the two can coexist as separate packages. Each has its own source
+# tree in the repository:
 #
-#   (none)                 com.shortcutdock.cc 1.3.25   ShortcutDockCC.bundle
-#   Probe/.target-plus     com.shortcutdock.plus 1.4.0  ShortcutDockPlus.bundle
+#   (none)                 com.shortcutdock.cc 1.3.26   ShortcutDockCC/
+#   Probe/.target-plus     com.shortcutdock.plus 1.4.4  ShortcutDockPlus/
 #
 # Run by apelin_project_build only: the variables below come from it, and a
 # build script with them empty would write to / — so it stops first.
@@ -17,26 +18,31 @@ set -eu
 cd "${APELIN_PROJECT_ROOT:?}"
 
 if [ -f Probe/.target-plus ]; then
-	pkg_id="com.shortcutdock.plus"
-	pkg_name="Shortcut Dock CC Plus"
-	pkg_version="1.4.3"
-	bundle_dir="ShortcutDockPlus.bundle"
+	module_src="ShortcutDockPlus/ShortcutDockPlus.m"
+	resources="ShortcutDockPlus"
 	executable="ShortcutDockPlus"
+	bundle_dir="ShortcutDockPlus.bundle"
+	daemon_src="DaemonPlus/ShortcutDockPlusDaemon.m"
+	daemon_entitlements="DaemonPlus/ShortcutDockPlusDaemon.entitlements"
+	daemon_plist="DaemonPlus/com.shortcutdock.plus.daemon.plist"
 	daemon_bin="shortcutdockplusd"
-	daemon_label="com.shortcutdock.plus.daemon"
-	root_list_controller="SDPRootListController"
+	postinst_src="DaemonPlus/postinst.sh"
+	prerm_src="DaemonPlus/prerm.sh"
+	control_src="control.plus"
+	pkg_id="com.shortcutdock.plus"
 else
-	pkg_id=""
-	pkg_name=""
-	pkg_version=""
-	bundle_dir="ShortcutDockCC.bundle"
+	module_src="ShortcutDockCC.m"
+	resources="ShortcutDockCC/Resources"
 	executable="ShortcutDockCC"
+	bundle_dir="ShortcutDockCC.bundle"
+	daemon_src="Daemon/ShortcutDockDaemon.m"
+	daemon_entitlements="Daemon/ShortcutDockDaemon.entitlements"
+	daemon_plist="Daemon/com.shortcutdock.cc.daemon.plist"
 	daemon_bin="shortcutdockd"
-	daemon_label="com.shortcutdock.cc.daemon"
-	root_list_controller="SDRootListController"
+	postinst_src="Daemon/postinst.sh"
+	prerm_src="Daemon/prerm.sh"
+	control_src="control"
 	pkg_id="com.shortcutdock.cc"
-	pkg_name="Shortcut Dock CC"
-	pkg_version="1.3.26"
 fi
 
 stage="$(mktemp -d "${TMPDIR:?}stage.XXXXXX")"
@@ -52,20 +58,6 @@ esac
 bundle="${stage:?}${APELIN_PREFIX}/Library/ControlCenter/Bundles/${bundle_dir:?}"
 mkdir -p "${bundle:?}" "${stage:?}/DEBIAN"
 
-# Two bundles in one process must not declare the same Objective-C classes.
-# The Plus target is the same source with every class renamed.
-source="ShortcutDockCC.m"
-if [ "${pkg_id:?}" = "com.shortcutdock.plus" ]; then
-	source="${work:?}/ShortcutDockPlus.m"
-	sed -e 's/\bShortcutDockCC\b/ShortcutDockPlus/g' \
-		-e 's/\bSDTileCell\b/SDPTileCell/g' \
-		-e 's/\bSDPanelController\b/SDPPanelController/g' \
-		-e 's/\bSDShortcutPickerController\b/SDPShortcutPickerController/g' \
-		-e 's/\bSDRootListController\b/SDPRootListController/g' \
-		-e 's/\bSDTileButtonController\b/SDPTileButtonController/g' \
-		ShortcutDockCC.m > "${source:?}"
-fi
-
 built=""
 for arch in ${archs:?}; do
 	obj="${work:?}/module-${arch:?}.o"
@@ -73,7 +65,7 @@ for arch in ${archs:?}; do
 	clang -arch "${arch}" -fobjc-arc -O2 -Wno-deprecated-declarations \
 		-DAPELIN_BUILD_ID="\"${APELIN_BUILD_ID:?}\"" \
 		-DSD_PACKAGE_ID="\"${pkg_id:?}\"" \
-		-c "${source:?}" -o "${obj:?}"
+		-c "${module_src:?}" -o "${obj:?}"
 	clang -arch "${arch}" -dynamiclib \
 		-o "${lib:?}" "${obj:?}" \
 		-F "${SDKROOT:?}/System/Library/PrivateFrameworks" \
@@ -91,18 +83,14 @@ else
 fi
 chmod 0755 "${bundle:?}/${executable:?}"
 
-sed -e "s|<string>com.shortcutdock.cc</string>|<string>${pkg_id:?}</string>|" \
-	-e "s|<string>ShortcutDockCC</string>|<string>${executable:?}</string>|g" \
-	-e "s|<string>快捷指令面板</string>|<string>快捷指令面板 Plus</string>|" \
-	-e "s|<string>1.1.0</string>|<string>${pkg_version:?}</string>|g" \
-	-e "s|<string>SDRootListController</string>|<string>${root_list_controller:?}</string>|" \
-	ShortcutDockCC/Resources/Info.plist > "${bundle:?}/Info.plist"
-cp ShortcutDockCC/Resources/Root.plist "${bundle:?}/Root.plist"
-for file in ShortcutDockCC/Resources/*.png; do
+cp "${resources:?}/Info.plist" "${bundle:?}/Info.plist"
+cp "${resources:?}/Root.plist" "${bundle:?}/Root.plist" 2>/dev/null || true
+cp "${resources:?}/Root.plist" "${bundle:?}/Root.plist" 2>/dev/null || true
+for file in "${resources:?}"/*.png; do
 	[ -f "${file:?}" ] || continue
 	cp "${file:?}" "${bundle:?}/"
 done
-chmod 0644 "${bundle:?}/Info.plist" "${bundle:?}"/*.png
+chmod 0644 "${bundle:?}/Info.plist" "${bundle:?}"/*.png 2>/dev/null || true
 
 # CCSupport module provider (off for now: Probe/.no-provider).
 if [ ! -f Probe/.no-provider ]; then
@@ -138,10 +126,10 @@ for arch in ${archs:?}; do
 	bin="${work:?}/daemon-${arch:?}"
 	clang -arch "${arch}" -fobjc-arc -O2 -Wno-deprecated-declarations \
 		-DSD_PACKAGE_ID="\"${pkg_id:?}\"" \
-		-c Daemon/ShortcutDockDaemon.m -o "${obj:?}"
+		-c "${daemon_src:?}" -o "${obj:?}"
 	clang -arch "${arch}" -o "${bin:?}" "${obj:?}" \
 		-framework Foundation -lsqlite3 -Wl,-undefined,dynamic_lookup
-	ldid -SDaemon/ShortcutDockDaemon.entitlements "${bin:?}"
+	ldid -S"${daemon_entitlements:?}" "${bin:?}"
 	built="${built} ${bin:?}"
 done
 if [ "${APELIN_BOOTSTRAP:?}" = "rootless" ]; then
@@ -151,26 +139,16 @@ else
 fi
 chmod 0755 "${stage:?}${APELIN_PREFIX}/usr/bin/${daemon_bin:?}"
 
-sed -e "s|@PREFIX@|${APELIN_PREFIX}|g" \
-	-e "s|com.shortcutdock.cc.daemon|${daemon_label:?}|g" \
-	-e "s|shortcutdockd|${daemon_bin:?}|g" \
-	Daemon/com.shortcutdock.cc.daemon.plist \
-	> "${stage:?}${APELIN_PREFIX}/Library/LaunchDaemons/${daemon_label:?}.plist"
-chmod 0644 "${stage:?}${APELIN_PREFIX}/Library/LaunchDaemons/${daemon_label:?}.plist"
+sed "s|@PREFIX@|${APELIN_PREFIX}|g" "${daemon_plist:?}" \
+	> "${stage:?}${APELIN_PREFIX}/Library/LaunchDaemons/$(basename "${daemon_plist:?}")"
+chmod 0644 "${stage:?}${APELIN_PREFIX}/Library/LaunchDaemons/$(basename "${daemon_plist:?}")"
 
-sed -e "s|@PREFIX@|${APELIN_PREFIX}|g" -e "s|@LABEL@|${daemon_label:?}|g" \
-	Daemon/postinst.sh > "${stage:?}/DEBIAN/postinst"
-sed -e "s|@PREFIX@|${APELIN_PREFIX}|g" -e "s|@LABEL@|${daemon_label:?}|g" \
-	Daemon/prerm.sh > "${stage:?}/DEBIAN/prerm"
+sed "s|@PREFIX@|${APELIN_PREFIX}|g" "${postinst_src:?}" > "${stage:?}/DEBIAN/postinst"
+sed "s|@PREFIX@|${APELIN_PREFIX}|g" "${prerm_src:?}" > "${stage:?}/DEBIAN/prerm"
 chmod 0755 "${stage:?}/DEBIAN/postinst" "${stage:?}/DEBIAN/prerm"
 
-# The repository's control file, retargeted at this package.
-sed -e "s/^Package:.*/Package: ${pkg_id:?}/" \
-	-e "s/^Name:.*/Name: ${pkg_name:?}/" \
-	-e "s/^Version:.*/Version: ${pkg_version:?}/" \
-	-e "s/^Architecture:.*/Architecture: ${APELIN_ARCHITECTURE:?}/" \
-	-e "s|^Description:.*|Description: Control Center module that runs the Shortcut you pick, one tap. roothide / rootless, CCSupport.${EXTRA_DESCRIPTION:-}|" \
-	control > "${stage:?}/DEBIAN/control"
+sed "s/^Architecture:.*/Architecture: ${APELIN_ARCHITECTURE:?}/" "${control_src:?}" \
+	> "${stage:?}/DEBIAN/control"
 chmod 0644 "${stage:?}/DEBIAN/control"
 
 dpkg-deb --root-owner-group -Zxz --build "${stage:?}" "${APELIN_PACKAGE_DIR:?}/"
