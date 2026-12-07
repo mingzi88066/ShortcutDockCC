@@ -80,19 +80,6 @@ mkdir -p ~/sdk && tar -xJf /tmp/sdk.tar.xz -C ~/sdk
 
 https://github.com/mingzi88066/ShortcutDockCC
 
-## 两个可并存的插件
+## 另一个仓库
 
-仓库里有**两套完整源码**，编译后是两个互不冲突的包：
-
-| 包 | 源码 | bundle | daemon | 偏好域 |
-| --- | --- | --- | --- | --- |
-| `com.shortcutdock.cc` 1.3.26 | `ShortcutDockCC.m`、`ShortcutDockCC/Resources`、`Daemon/` | `ShortcutDockCC.bundle` | `shortcutdockd` | `com.shortcutdock.cc` |
-| `com.shortcutdock.plus` 1.4.4 | `ShortcutDockPlus/ShortcutDockPlus.m`、`ShortcutDockPlus/`、`DaemonPlus/` | `ShortcutDockPlus.bundle` | `shortcutdockplusd` | `com.shortcutdock.plus` |
-
-两套源码的差別只在标识与类名（`SDP` 前缀），功能相同；两个包可以同时安装，各用各的 daemon 与偏好域。
-
-构建开关（`apelin/build.sh`）：
-
-- 无标记文件 → 构建 `com.shortcutdock.cc`
-- `touch Probe/.target-plus` → 构建 `com.shortcutdock.plus`
-- `touch Probe/.no-provider` → 不打包 CCSupport 模块提供者（当前默认，单磁贴）
+同一功能的 Plus 版在独立仓库：https://github.com/mingzi88066/ShortcutDockPlus （包名 `com.shortcutdock.plus`，可与本插件同时安装）。
