@@ -991,7 +991,7 @@ static UIImage *SDShortcutIconForSelection(CGFloat size) {
             SEL imageSelector = NSSelectorFromString(@"imageWithSize:scale:");
             if ([drawer respondsToSelector:imageSelector]) {
                 id rendered = ((id(*)(id, SEL, CGSize, double))objc_msgSend)(
-                    drawer, imageSelector, CGSizeMake(size, size), 3.0);
+                    drawer, imageSelector, CGSizeMake(180.0, 180.0), 3.0);
                 if ([rendered isKindOfClass:UIImage.class]) {
                     image = rendered;
                 } else {
@@ -1016,40 +1016,6 @@ static UIImage *SDShortcutIconForSelection(CGFloat size) {
         SDLogErr("icon rendering failed: %{public}@", exception.reason);
     }
 
-    if (image == nil) {
-        // Draw it ourselves: rounded plate plus the glyph in white.
-        @try {
-            UIGraphicsBeginImageContextWithOptions(CGSizeMake(size, size), NO, 3.0);
-            UIBezierPath *plate = [UIBezierPath
-                bezierPathWithRoundedRect:CGRectMake(0, 0, size, size)
-                              cornerRadius:size * 0.22];
-            [[UIColor colorWithRed:0.20 green:0.55 blue:0.95 alpha:1.0] setFill];
-            [plate fill];
-            NSString *character = nil;
-            uint32_t code = (uint32_t)glyph;
-            if (code >= 32 && code <= 0x10FFFF) {
-                UTF32Char scalar = (UTF32Char)code;
-                character = [[NSString alloc] initWithBytes:&scalar
-                                                     length:sizeof(scalar)
-                                                   encoding:NSUTF32LittleEndianStringEncoding];
-            }
-            if (character.length > 0) {
-                NSDictionary *attributes = @{
-                    NSFontAttributeName : [UIFont systemFontOfSize:size * 0.55
-                                                            weight:UIFontWeightSemibold],
-                    NSForegroundColorAttributeName : UIColor.whiteColor
-                };
-                CGSize textSize = [character sizeWithAttributes:attributes];
-                [character drawAtPoint:CGPointMake((size - textSize.width) / 2.0,
-                                                   (size - textSize.height) / 2.0)
-                        withAttributes:attributes];
-            }
-            image = UIGraphicsGetImageFromCurrentImageContext();
-            UIGraphicsEndImageContext();
-        } @catch (__unused NSException *exception) {
-            image = nil;
-        }
-    }
 
     SDDumpIconImage(image);
     return image;
@@ -1871,7 +1837,7 @@ static void SDCallSuperVoid(id self, SEL command) {
 - (UIImage *)iconGlyph {
     // Control Center draws the module's glyph, not its content view, so the
     // selected shortcut's own icon has to be handed to it here.
-    UIImage *shortcutIcon = SDSelectedShortcutIcon(60.0);
+    UIImage *shortcutIcon = SDSelectedShortcutIcon(180.0);
     SDWriteDebug(@"IconGlyph", [NSString stringWithFormat:@"called cls=%@", shortcutIcon ? NSStringFromClass(shortcutIcon.class) : @"nil"]);
     if (shortcutIcon != nil) {
         return [shortcutIcon imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
@@ -1886,7 +1852,7 @@ static void SDCallSuperVoid(id self, SEL command) {
 }
 
 - (UIImage *)selectedIconGlyph {
-    UIImage *shortcutIcon = SDSelectedShortcutIcon(60.0);
+    UIImage *shortcutIcon = SDSelectedShortcutIcon(180.0);
     if (shortcutIcon != nil) {
         return [shortcutIcon imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
     }
