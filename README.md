@@ -55,11 +55,17 @@ oslog | grep ShortcutDockCC
 
 ## 构建
 
-推送到 `main` 会自动跑 GitHub Actions（`.github/workflows/build.yml`）：Theos + iPhoneOS16.5 SDK + ldid → `make package` → artifact + Release。
+推送到 `main` 会自动跑 GitHub Actions（`.github/workflows/build.yml`）。CI 不依赖 Theos：直接用 `clang` 编译两个架构、`ld64.lld` 链接、`ldid` 签名、`scripts/make_fat.py` 合 fat、`dpkg-deb` 打包。产物进 Actions artifact，同时覆盖上传到 Release `v1.0.0`。
 
-本地：
+本地同样流程：
 
 ```sh
-export THEOS=$HOME/theos
-make package FINALPACKAGE=1
+sudo apt install clang lld
+curl -L -o /tmp/sdk.tar.xz https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz
+mkdir -p ~/sdk && tar -xJf /tmp/sdk.tar.xz -C ~/sdk
+# 按 workflow 里的命令编译、合 fat、dpkg-deb 打包
 ```
+
+## 仓库
+
+https://github.com/mingzi88066/ShortcutDockCC
