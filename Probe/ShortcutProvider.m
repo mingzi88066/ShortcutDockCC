@@ -182,6 +182,55 @@ static void SDRunSlot(NSUInteger slot, id context) {
 
 static char kSDSlotKey;
 
+static void SDKVCDebug(NSString *key) {
+    @try {
+        CFPreferencesSetAppValue(CFSTR("KVCKey"), (__bridge CFPropertyListRef)key,
+                                 CFSTR(SD_DOMAIN));
+        CFPreferencesAppSynchronize(CFSTR(SD_DOMAIN));
+    } @catch (__unused NSException *exception) {
+    }
+}
+
+// Control Center sets properties on the module by KVC; a run-time class has no
+// declared accessors for them, and an unknown key would abort SpringBoard.
+static void SDTileSetValue(id self, SEL command, id value, NSString *key) {
+    @try {
+        struct objc_super superInfo = { self, class_getSuperclass(object_getClass(self)) };
+        ((void (*)(struct objc_super *, SEL, id, id))objc_msgSendSuper)(&superInfo, command,
+                                                                       value, key);
+    } @catch (NSException *exception) {
+        SDKVCDebug(key);
+    }
+}
+
+static id SDTileValue(id self, SEL command, NSString *key) {
+    @try {
+        struct objc_super superInfo = { self, class_getSuperclass(object_getClass(self)) };
+        return ((id(*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&superInfo, command, key);
+    } @catch (NSException *exception) {
+        SDKVCDebug(key);
+        return nil;
+    }
+}
+
+static void SDTileSetUndefined(id self, SEL command, id value, NSString *key) {
+    SDKVCDebug(key);
+}
+
+static id SDTileValueUndefined(id self, SEL command, NSString *key) {
+    SDKVCDebug(key);
+    return nil;
+}
+
+static id SDTileModuleContext(id self, SEL command) {
+    struct objc_super superInfo = { self, class_getSuperclass(object_getClass(self)) };
+    return ((id(*)(struct objc_super *, SEL))objc_msgSendSuper)(&superInfo, command);
+}
+
+static id SDTileContentForContext(id self, SEL command, id context) {
+    return nil;
+}
+
 static BOOL SDTileIsSelected(id self, SEL command) {
     return NO;
 }
@@ -223,6 +272,12 @@ static Class SDTileClass(void) {
     class_addMethod(cls, @selector(setSelected:), (IMP)SDTileSetSelected, "v@:B");
     class_addMethod(cls, @selector(iconGlyph), (IMP)SDTileIconGlyph, "@@:");
     class_addMethod(cls, @selector(setContentModuleContext:), (IMP)SDTileSetContext, "v@:@");
+    class_addMethod(cls, @selector(setValue:forKey:), (IMP)SDTileSetValue, "v@:@@");
+    class_addMethod(cls, @selector(valueForKey:), (IMP)SDTileValue, "@@:@");
+    class_addMethod(cls, @selector(setValue:forUndefinedKey:), (IMP)SDTileSetUndefined, "v@:@@");
+    class_addMethod(cls, @selector(valueForUndefinedKey:), (IMP)SDTileValueUndefined, "@@:@");
+    class_addMethod(cls, @selector(contentModuleContext), (IMP)SDTileModuleContext, "@@:");
+    class_addMethod(cls, @selector(contentViewControllerForContext:), (IMP)SDTileContentForContext, "@@:@");
     objc_registerClassPair(cls);
     return cls;
 }
