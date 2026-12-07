@@ -1023,7 +1023,20 @@ static UIImage *SDShortcutIconForSelection(CGFloat size) {
     return image;
 }
 
+// The tile has two entry points (its own tap gesture and the module's
+// -setSelected:); one tap must run the shortcut once.
+static NSTimeInterval gSDLastRunTime = 0;
+static NSString *gSDLastRunName = nil;
+
 static void SDRunShortcut(NSString *name, id context) {
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    if (gSDLastRunName != nil && [gSDLastRunName isEqualToString:name] &&
+        (now - gSDLastRunTime) < 1.5) {
+        SDLog("run ignored (debounce) %{public}@", name);
+        return;
+    }
+    gSDLastRunTime = now;
+    gSDLastRunName = [name copy];
     if (name.length == 0) {
         NSArray<NSString *> *known = SDKnownShortcutNames();
         name = known.firstObject;

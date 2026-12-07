@@ -19,7 +19,7 @@ cd "${APELIN_PROJECT_ROOT:?}"
 if [ -f Probe/.target-plus ]; then
 	pkg_id="com.shortcutdock.plus"
 	pkg_name="Shortcut Dock CC Plus"
-	pkg_version="1.4.2"
+	pkg_version="1.4.3"
 	bundle_dir="ShortcutDockPlus.bundle"
 	executable="ShortcutDockPlus"
 	daemon_bin="shortcutdockplusd"
@@ -36,7 +36,7 @@ else
 	root_list_controller="SDRootListController"
 	pkg_id="com.shortcutdock.cc"
 	pkg_name="Shortcut Dock CC"
-	pkg_version="1.3.25"
+	pkg_version="1.3.26"
 fi
 
 stage="$(mktemp -d "${TMPDIR:?}stage.XXXXXX")"
